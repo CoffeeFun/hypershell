@@ -110,7 +110,7 @@ the SDK with no package index:
 umask 0022
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index /absolute/path/to/hypershell_runtime-0.1.0-py3-none-any.whl
+python -m pip install --no-index /absolute/path/to/hypershell_runtime-0.2.0-py3-none-any.whl
 ```
 
 Replace the example filename with the actual release wheel. On macOS, use the
@@ -227,18 +227,18 @@ selected formats, verifies the packages, and prints SHA-256 digests. Use
 Seatbelt Runtime wheel.
 
 Install the same release of the system package and SDK. These commands use
-x86-64 packages from release `0.1.0`. Substitute the filenames printed by your build.
+x86-64 packages from release `0.2.0`. Substitute the filenames printed by your build.
 
 ```bash
 # openEuler
-sudo dnf install ./dist/hypershell-0.1.0-1.x86_64.rpm
+sudo dnf install ./dist/hypershell-0.2.0-1.x86_64.rpm
 
 # Ubuntu
-sudo apt install ./dist/hypershell_0.1.0-1_amd64.deb
-sudo apt install ./dist/hypershell-apparmor_0.1.0-1_all.deb
+sudo apt install ./dist/hypershell_0.2.0-1_amd64.deb
+sudo apt install ./dist/hypershell-apparmor_0.2.0-1_all.deb
 
 # SDK virtualenv, on either Linux distribution
-python -m pip install ./dist/hypershell_runtime-0.1.0-py3-none-any.whl
+python -m pip install ./dist/hypershell_runtime-0.2.0-py3-none-any.whl
 ```
 
 The Ubuntu companion is opt-in. It attaches to `/usr/bin/hypershell` and is

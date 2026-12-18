@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "hypershell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hypershell-backend-linux",
  "hypershell-backend-macos",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "hypershell-backend-linux"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "hypershell-core",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "hypershell-backend-macos"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hypershell-core",
  "libc",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "hypershell-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "blake3",
@@ -396,14 +396,14 @@ dependencies = [
 
 [[package]]
 name = "hypershell-exec-rules"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "hypershell-gateway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bytes",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "hypershell-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "hypershell-exec-rules",

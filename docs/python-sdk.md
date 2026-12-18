@@ -9,7 +9,7 @@
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install ./dist/hypershell_runtime-0.1.0-py3-none-any.whl
+python -m pip install ./dist/hypershell_runtime-0.2.0-py3-none-any.whl
 ```
 
 Linux 可先导入 SDK，首次启动 Runtime 时才验证系统二进制并执行协议握手。文件缺失时抛出 `RuntimeUnavailable` 并提示系统安装命令。macOS 在导入时验证包内 Runtime。真实执行所需的委托上下文见 [cgroup 委托](cgroup-delegate.md)。

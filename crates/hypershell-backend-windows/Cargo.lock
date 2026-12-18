@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "hypershell-backend-windows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hypershell-core",
  "hypershell-gateway",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "hypershell-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -553,14 +553,14 @@ dependencies = [
 
 [[package]]
 name = "hypershell-exec-rules"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "hypershell-gateway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "hypershell-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "hypershell-exec-rules",
