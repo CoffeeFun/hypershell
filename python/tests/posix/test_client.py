@@ -44,7 +44,7 @@ def send(value):
         frame = frame[os.write(1, frame):]
 hello = receive()
 hello_response = {"id": hello["id"], "type": "hello_ok", "proto": 3,
-    "version": "0.1.0", "probe": {}, "features": ["exec",
+    "version": __EXPECTED_VERSION__, "probe": {}, "features": ["exec",
     "policy.register", "policy.forget", "job.run", "job.wait", "job.kill",
     "job.list", "job.inspect", "job.forget"]}
 '''
@@ -77,7 +77,9 @@ class ClientTests(unittest.TestCase):
     def runtime(self, code: str, *, hello: str = "send(hello_response)") -> Path:
         self.serial += 1
         path = Path(self.temp.name) / f"runtime-{self.serial}"
-        path.write_text(f"#!{sys.executable} -IS\n" + _FAKE_PREFIX + hello + "\n" + code)
+        path.write_text(f"#!{sys.executable} -IS\n"
+                        + _FAKE_PREFIX.replace("__EXPECTED_VERSION__", repr(EXPECTED_RUNTIME_VERSION))
+                        + hello + "\n" + code)
         path.chmod(0o700)
         self.fake_paths.add(path)
         return path
@@ -215,7 +217,7 @@ receive()
         changes = (
             'hello_response["proto"] = True',
             'hello_response["proto"] = 1',
-            'hello_response["version"] = "0.2.0"',
+            f'hello_response["version"] = {EXPECTED_RUNTIME_VERSION!r} + "-mismatch"',
             'hello_response["features"] = ["exec"]',
             'hello_response["features"] = [1]',
             'hello_response["probe"] = None',

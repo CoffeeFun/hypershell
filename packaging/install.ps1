@@ -4,7 +4,7 @@
 #   irm https://raw.gitcode.com/openeuler/hypershell/raw/master/packaging/install.ps1 | iex
 #
 # Or from a downloaded copy:
-#   powershell -ExecutionPolicy Bypass -File install.ps1 [-Version v0.1.0]
+#   powershell -ExecutionPolicy Bypass -File install.ps1 [-Version v0.2.0]
 #       [-VenvDir .\.venv] [-SkipSdk] [-SdkOnly] [-InstallDir DIR] [-AddPath]
 #
 # Every downloaded file is verified against the release's SHA256SUMS before

@@ -44,7 +44,7 @@ def expected_runtime_version(sdk_version: str) -> str:
 
 
 # `hypershell --version` appends the source revision when the binary was built
-# with git metadata available: `hypershell 0.1.0 (git 8c4c95f6d2a1-dirty)`.
+# with git metadata available: `hypershell 0.2.0 (git 8c4c95f6d2a1-dirty)`.
 # Only the version component is pinned; the revision suffix is diagnostic and
 # must still be exactly this well-formed shape or the line is rejected.
 _GIT_REVISION_SUFFIX = r"(?: \(git [0-9a-f]{4,40}(?:-dirty)?\))?"
