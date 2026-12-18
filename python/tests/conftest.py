@@ -53,7 +53,8 @@ def release_tree(tmp_path):
     for name in ("_runtime.py", "_version.py", "_platform.py"):
         shutil.copyfile(source / "hypershell" / name, package / "hypershell" / name)
     cargo = tmp_path / "Cargo.toml"
-    cargo.write_text('[workspace.package]\nversion = "0.1.0"\n')
+    version = runpy.run_path(str(source / "hypershell" / "_version.py"))["VERSION"]
+    cargo.write_text(f'[workspace.package]\nversion = "{version}"\n')
     backend = runpy.run_path(str(package / "tools/_build_backend.py"))
     workspace = tmp_path / "crates/hypershell-backend-windows" if sys.platform == "win32" else tmp_path
     release = (workspace / "target" / backend["native_release_target"]()

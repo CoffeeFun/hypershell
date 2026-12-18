@@ -89,7 +89,7 @@ def test_release_staging_and_self_contained_sdist_integrity(release_tree, native
     assert destination.stat().st_mode & 0o777 == 0o755
     manifest = json.loads(destination.with_name("runtime-origin.json").read_text())
     assert manifest == {"target": release.parent.parent.name, "profile": "release",
-                        "runtime_version": "0.1.0",
+                        "runtime_version": (package / "VERSION").read_text().strip(),
                         "sha256": hashlib.sha256(destination.read_bytes()).hexdigest()}
     # An sdist has neither Cargo sources nor target/. It must reuse exactly
     # its bundled, digested musl release rather than inspect PATH or compile.
@@ -105,7 +105,7 @@ def test_release_staging_and_self_contained_sdist_integrity(release_tree, native
 
 @pytest.mark.parametrize("field,value", [
     ("target", "foreign"), ("profile", "debug"),
-    ("runtime_version", "0.2.0"),
+    ("runtime_version", "9.9.9"),
 ])
 def test_sdist_rejects_foreign_origin_before_replacing_bundle(release_tree, native_runtime, field, value):
     _, release, cargo, stage = release_tree

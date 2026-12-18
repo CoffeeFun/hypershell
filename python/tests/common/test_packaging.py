@@ -52,7 +52,7 @@ def test_non_release_override_is_rejected(release_tree):
 
 def test_version_drift_between_cargo_and_sdk_is_rejected(release_tree):
     _, _, cargo, stage = release_tree
-    cargo.write_text('[workspace.package]\nversion = "0.2.0"\n')
+    cargo.write_text('[workspace.package]\nversion = "9.9.9"\n')
     with pytest.raises(RuntimeError, match="Cargo runtime version"):
         stage()
 

@@ -17,21 +17,22 @@ from hypershell.client import bundled_runtime_path
 def test_macos_wheel_release_gate(tmp_path, failure):
     root = Path(__file__).resolve().parents[2]
     inspector = runpy.run_path(str(root / "tools/verify_wheel.py"))["verify"]
+    version = runpy.run_path(str(root / "hypershell/_version.py"))["VERSION"]
     runtime = bundled_runtime_path().read_bytes() if failure != "dynamic" else Path("/usr/bin/true").read_bytes()
     native = runpy.run_path(str(root / "hypershell/_platform.py"))
     target, platform_tag = native["native_identity"]()
     if failure == "origin-target":
         target = "foreign-apple-darwin"
     tag = f"py3-none-{platform_tag}" if failure != "tag" else "py3-none-any"
-    prefix = "hypershell_runtime-0.1.0.dist-info/"
+    prefix = f"hypershell_runtime-{version}.dist-info/"
     contents = {
         prefix + "WHEEL": f"Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: {tag}\n".encode(),
-        prefix + "METADATA": b"Metadata-Version: 2.4\nName: hypershell\nVersion: 0.1.0\n",
+        prefix + "METADATA": f"Metadata-Version: 2.4\nName: hypershell\nVersion: {version}\n".encode(),
         prefix + "licenses/LICENSE": (root / "LICENSE").read_bytes(),
         "hypershell/bin/hypershell": runtime,
         "hypershell/bin/runtime-origin.json": json.dumps({
             "target": target, "profile": "release",
-            "runtime_version": "0.1.0",
+            "runtime_version": version,
             "sha256": "0" * 64 if failure == "digest" else hashlib.sha256(runtime).hexdigest(),
         }).encode(),
     }
@@ -52,7 +53,7 @@ def test_macos_wheel_release_gate(tmp_path, failure):
     if failure == "traversal":
         contents["../outside"] = b"invalid"
     file_tag = "foreign_platform" if failure == "filename" else platform_tag
-    path = tmp_path / f"hypershell_runtime-0.1.0-py3-none-{file_tag}.whl"
+    path = tmp_path / f"hypershell_runtime-{version}-py3-none-{file_tag}.whl"
     with zipfile.ZipFile(path, "w") as wheel:
         for name, data in contents.items():
             member = zipfile.ZipInfo(name)
