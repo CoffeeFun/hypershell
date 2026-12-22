@@ -31,6 +31,37 @@ The installed SDK also exercises `Executor.run(code=...)`,
 base interpreter of the calling Python environment, and the MXC policy
 grants that interpreter installation read-only access for Python jobs.
 
+## MXC interactive terminal acceptance
+
+From a logged-in Windows desktop, install the test-only PTY driver and run
+the terminal smoke against an MXC profile that grants the calling Python
+installation read access and the supplied workspace write access:
+
+```powershell
+py -m pip install pywinpty
+py tests/windows/terminal_smoke.py --runtime $runtime --profile C:\Test\coding-agent.toml
+```
+
+The test exercises real ConPTY input, output, initial window size, resize,
+filesystem isolation, normal exit, timeout and descendant cleanup, output limits and redirected
+binary stdin/stdout. For a complete CodeAgent installation, also supply
+`--codeagent C:\Test\bin\codeagent.exe` and, if applicable,
+`--settings C:\Test\agent-settings.json`. The optional test launches its
+bundled terminal diagnostic and standalone TUI, opens help, then quits.
+
+For a Legacy installation, run the same terminal harness with the approved
+caller and an authorized workspace parent:
+
+```powershell
+py tests/windows/terminal_smoke.py --runtime $runtime --profile C:\Test\legacy-coding-agent.toml --workspace-parent C:\Test\projects --legacy
+```
+
+This creates 80 worker-owned state files, reopens the same workspace in a
+second terminal job, verifies read/write access, and exercises a 160,000-character
+input burst with a delayed reader. It verifies grants across ACL journal batches
+and checks that a workspace over the 16,384-object inspection limit is rejected
+before the payload executes.
+
 Use `--require-deny-glob` for Windows MXC release acceptance. The CLI test
 checks Profile and Job glob denies, unaffected files, per-pattern match counts,
 removal of overlapping read-only and read-write grants, writable ancestor

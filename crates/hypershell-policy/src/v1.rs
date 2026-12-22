@@ -2082,12 +2082,10 @@ fn read_output_limit(t: &Scope<'_>, v: &mut Validator, name: &str, backend: &str
         .and_then(Value::as_str)
     {
         Some("unlimited") => {
-            if backend != WINDOWS_LEGACY_BACKEND {
+            if !matches!(backend, "windows.mxc" | WINDOWS_LEGACY_BACKEND) {
                 v.error(
                     t.field(name),
-                    format!(
-                        "unlimited {name} is supported only by windows.legacy forward delivery"
-                    ),
+                    format!("unlimited {name} requires windows.mxc or windows.legacy"),
                 );
             }
             0
@@ -2603,14 +2601,18 @@ enforcement = "host"
     }
 
     #[test]
-    fn legacy_supports_unlimited_output() {
-        let profile = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
-        let unlimited = profile
-            .replace("stdout_max = \"1MiB\"", "stdout_max = \"unlimited\"")
-            .replace("stderr_max = \"1MiB\"", "stderr_max = \"unlimited\"");
-        let parsed = PolicyDocumentV1::parse(&unlimited).unwrap();
-        assert_eq!(parsed.resources.stdout_max, 0);
-        assert_eq!(parsed.resources.stderr_max, 0);
+    fn windows_supports_unlimited_output() {
+        for profile in [
+            include_str!("../../../profiles/windows/legacy-tool-execution.toml"),
+            include_str!("../../../profiles/windows/tool-execution.toml"),
+        ] {
+            let unlimited = profile
+                .replace("stdout_max = \"1MiB\"", "stdout_max = \"unlimited\"")
+                .replace("stderr_max = \"1MiB\"", "stderr_max = \"unlimited\"");
+            let parsed = PolicyDocumentV1::parse(&unlimited).unwrap();
+            assert_eq!(parsed.resources.stdout_max, 0);
+            assert_eq!(parsed.resources.stderr_max, 0);
+        }
     }
 
     #[test]

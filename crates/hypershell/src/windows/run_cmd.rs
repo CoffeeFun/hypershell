@@ -4,6 +4,7 @@ use crate::{audit::Audit, platform, profile, run_diagnostics};
 use hypershell_core::execution::{ExecutionBackend, ExecutionError, JobSpec, TerminationReason};
 use std::{
     ffi::{OsStr, OsString},
+    io::IsTerminal,
     io::{self, Read, Write},
     os::windows::io::AsRawHandle,
     path::Path,
@@ -13,7 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::ERROR_INVALID_HANDLE,
@@ -195,11 +196,17 @@ pub fn run(
             return Ok(ExitCode::from(126));
         }
     };
+    let interactive = !stdin
+        && matches!(snapshot.backend(), "windows.mxc" | "windows.legacy")
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal();
     let mut job = JobSpec::new(Arc::new(snapshot), argv);
+    job.interactive_stdio = interactive;
     job.timeout = options.timeout_ms.map(Duration::from_millis);
     job.resources = options.resources;
     job.max_output_bytes = options.max_output_bytes;
-    let output = if job.snapshot.backend() == "windows.legacy" {
+    let output = if !interactive && job.snapshot.backend() == "windows.legacy" {
         let (tx, rx) = std::sync::mpsc::sync_channel(64);
         job.forward_output = Some(tx);
         Some(rx)
@@ -259,6 +266,17 @@ pub fn run(
             }
         }
         let timeout = prepared.effective_timeout();
+        let mut console = if interactive {
+            match ConsoleTerminal::new() {
+                Ok(console) => Some(console),
+                Err(error) => {
+                    prepared.discard().map_err(io::Error::other)?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let handle = runtime.execute(prepared).map_err(io::Error::other)?;
         let mut stdout = WorkloadOutput::new(io::stdout());
         let mut stderr = WorkloadOutput::new(io::stderr());
@@ -277,6 +295,9 @@ pub fn run(
         let mut cancellation_requested = false;
         let result = loop {
             drain()?;
+            if let Some(console) = &mut console {
+                console.pump(&handle)?;
+            }
             if !cancellation_requested && interrupted_signal() != 0 {
                 runtime
                     .terminate(handle.id(), TerminationReason::Killed)
@@ -288,13 +309,24 @@ pub fn run(
                 outcome => break outcome.map_err(io::Error::other)?,
             }
         };
+        if let Some(console) = &mut console {
+            console.pump(&handle)?;
+            console.flush_output(true)?;
+            console.completed = matches!(result.reason, TerminationReason::Exited { .. });
+        }
+        let mirrored = console
+            .as_ref()
+            .is_some_and(|console| console.terminal.is_some());
+        drop(console);
         audit.exited(&job.snapshot, &result, timeout)?;
         if output.is_some() {
             drain()?;
             stdout.write(&[], true)?;
             stderr.write(&[], true)?;
         } else {
-            stdout.write(&result.stdout, true)?;
+            if !mirrored {
+                stdout.write(&result.stdout, true)?;
+            }
             stderr.write(&result.stderr, true)?;
         }
         run_diagnostics::write_termination(&mut io::stderr().lock(), &result)?;
@@ -427,5 +459,470 @@ mod exit_status_tests {
         assert_eq!(cli_exit_status(125), 125);
         assert_eq!(cli_exit_status(256), 1);
         assert_eq!(cli_exit_status(0xffff0000u32 as i32), 1);
+    }
+}
+
+// Some ConPTY versions encode ESC as a key-down/key-up pair, or wrap
+// each character of a terminal control sequence in a synthetic key record.
+const WIN32_ESCAPE: &[u8] = b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_";
+const WIN32_SYNTHETIC_KEY: &[u8] = b"\x1b[0;0;";
+const WIN32_SYNTHETIC_KEY_END: &[u8] = b";1;0;1_";
+const WIN32_SYNTHETIC_ESCAPE: &[u8] = b"\x1b[0;0;27;1;0;1_";
+
+enum Sequence<T> {
+    Incomplete,
+    Complete(T),
+    Other,
+}
+
+// Only restore SGR mouse reports and bracketed paste boundaries. Ordinary
+// Home, cursor and function keys retain their original Win32 input records.
+fn terminal_sequence(input: &[u8]) -> Sequence<usize> {
+    for marker in [b"[200~", b"[201~"] {
+        if input.starts_with(marker) {
+            return Sequence::Complete(marker.len());
+        }
+        if marker.starts_with(input) {
+            return Sequence::Incomplete;
+        }
+    }
+    let Some(params) = input.strip_prefix(b"[<") else {
+        return Sequence::Other;
+    };
+    let count = params.iter().take(32).take_while(|&&b| b.is_ascii_digit() || b == b';').count();
+    if count == params.len() {
+        return Sequence::Incomplete;
+    }
+    let mut fields = params[..count].split(|&b| b == b';');
+    if matches!(params.get(count), Some(b'M' | b'm'))
+        && (0..3).all(|_| fields.next().is_some_and(|field| !field.is_empty()))
+        && fields.next().is_none()
+    {
+        return Sequence::Complete(2 + count + 1);
+    }
+    Sequence::Other
+}
+
+fn win32_terminal_sequence(input: &[u8]) -> Sequence<(usize, Vec<u8>)> {
+    if !input.starts_with(WIN32_SYNTHETIC_ESCAPE) {
+        return if WIN32_SYNTHETIC_ESCAPE.starts_with(input) {
+            Sequence::Incomplete
+        } else {
+            Sequence::Other
+        };
+    }
+    let mut consumed = WIN32_SYNTHETIC_ESCAPE.len();
+    let mut bytes = vec![0x1b];
+    // Two CSI bytes, at most 32 parameter bytes and the terminator.
+    for _ in 0..35 {
+        let rest = &input[consumed..];
+        let Some(record) = rest.strip_prefix(WIN32_SYNTHETIC_KEY) else {
+            return if WIN32_SYNTHETIC_KEY.starts_with(rest) {
+                Sequence::Incomplete
+            } else {
+                Sequence::Other
+            };
+        };
+        let digits = record.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 3 {
+            return Sequence::Other;
+        }
+        if digits == record.len() {
+            return Sequence::Incomplete;
+        }
+        let Some(ch) = std::str::from_utf8(&record[..digits])
+            .ok()
+            .and_then(|value| value.parse::<u8>().ok())
+        else {
+            return Sequence::Other;
+        };
+        let end = &record[digits..];
+        if !end.starts_with(WIN32_SYNTHETIC_KEY_END) {
+            return if WIN32_SYNTHETIC_KEY_END.starts_with(end) {
+                Sequence::Incomplete
+            } else {
+                Sequence::Other
+            };
+        }
+        consumed += WIN32_SYNTHETIC_KEY.len() + digits + WIN32_SYNTHETIC_KEY_END.len();
+        bytes.push(ch);
+        match terminal_sequence(&bytes[1..]) {
+            Sequence::Incomplete => {}
+            Sequence::Complete(_) => return Sequence::Complete((consumed, bytes)),
+            Sequence::Other => return Sequence::Other,
+        }
+    }
+    Sequence::Other
+}
+
+fn console_input_ready(bytes: &mut Vec<u8>) -> usize {
+    let mut pos = 0;
+    while let Some(offset) = bytes[pos..].iter().position(|&b| b == 0x1b) {
+        pos += offset;
+        let tail = &bytes[pos..];
+        match win32_terminal_sequence(tail) {
+            Sequence::Incomplete => return pos,
+            Sequence::Complete((consumed, sequence)) => {
+                let len = sequence.len();
+                bytes.splice(pos..pos + consumed, sequence);
+                pos += len;
+                continue;
+            }
+            Sequence::Other => {}
+        }
+        if WIN32_ESCAPE.starts_with(tail) {
+            return pos;
+        }
+        let escape = if tail.starts_with(WIN32_ESCAPE) { WIN32_ESCAPE.len() } else { 1 };
+        match terminal_sequence(&tail[escape..]) {
+            Sequence::Incomplete => return pos,
+            Sequence::Complete(len) => {
+                if escape > 1 {
+                    bytes.drain(pos + 1..pos + escape);
+                }
+                pos += len + 1;
+            }
+            Sequence::Other => pos += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Console mode and input relay shared by MXC and Legacy.
+struct ConsoleTerminal {
+    input_handle: usize,
+    output: io::Stdout,
+    input_mode: u32,
+    output_mode: u32,
+    stop: Arc<AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    keys: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    terminal: Option<Arc<dyn hypershell_core::backend::JobTerminal>>,
+    pending: Vec<u8>,
+    escape_since: Option<Instant>,
+    output_pending: Vec<u8>,
+    size: [i16; 2],
+    completed: bool,
+}
+
+impl ConsoleTerminal {
+    fn new() -> io::Result<Self> {
+        use windows_sys::Win32::System::Console::*;
+        let input = io::stdin();
+        let output = io::stdout();
+        let mut input_mode = 0;
+        let mut output_mode = 0;
+        unsafe {
+            if GetConsoleMode(input.as_raw_handle(), &mut input_mode) == 0
+                || GetConsoleMode(output.as_raw_handle(), &mut output_mode) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // Match the pseudoconsole's deferred wrap at the last column.
+            if SetConsoleMode(
+                output.as_raw_handle(),
+                output_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // Forward Ctrl-C as a key to the guest application. Ctrl-Break
+            // remains a host cancellation event.
+            let raw = (input_mode
+                & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT))
+                | ENABLE_VIRTUAL_TERMINAL_INPUT;
+            if SetConsoleMode(input.as_raw_handle(), raw) == 0 {
+                let error = io::Error::last_os_error();
+                SetConsoleMode(output.as_raw_handle(), output_mode);
+                return Err(error);
+            }
+        }
+        Ok(Self {
+            input_handle: input.as_raw_handle() as usize,
+            output,
+            input_mode,
+            output_mode,
+            stop: Arc::new(AtomicBool::new(false)),
+            reader: None,
+            keys: None,
+            terminal: None,
+            pending: Vec::new(),
+            escape_since: None,
+            output_pending: Vec::new(),
+            size: [0, 0],
+            completed: false,
+        })
+    }
+
+    fn pump(&mut self, handle: &hypershell_core::execution::JobHandle) -> io::Result<()> {
+        use windows_sys::Win32::System::Console::*;
+        if self.terminal.is_none() {
+            self.terminal = handle.terminal();
+            if self.terminal.is_some() {
+                let (tx, rx) = std::sync::mpsc::sync_channel(16);
+                let stop = self.stop.clone();
+                self.keys = Some(rx);
+                let input_handle = self.input_handle;
+                self.reader = Some(std::thread::spawn(move || {
+                    // Leave space for a retained prefix in a 4096-byte terminal
+                    // frame even if each UTF-16 unit expands to three UTF-8 bytes.
+                    let mut buffer = [0u16; 1024];
+                    let mut high_surrogate = None;
+                    while !stop.load(Ordering::Acquire) {
+                        let mut count = 0;
+                        let ok = unsafe {
+                            ReadConsoleW(
+                                input_handle as _,
+                                buffer.as_mut_ptr().cast(),
+                                buffer.len() as u32,
+                                &mut count,
+                                ptr::null(),
+                            )
+                        };
+                        if ok == 0 || count == 0 {
+                            break;
+                        }
+                        let mut wide = Vec::with_capacity(count as usize + 1);
+                        if let Some(high) = high_surrogate.take() {
+                            wide.push(high);
+                        }
+                        wide.extend_from_slice(&buffer[..count as usize]);
+                        if wide.last().is_some_and(|ch| (0xd800..=0xdbff).contains(ch)) {
+                            high_surrogate = wide.pop();
+                        }
+                        let bytes = String::from_utf16_lossy(&wide).into_bytes();
+                        if !bytes.is_empty() && tx.send(bytes).is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+        }
+        let Some(terminal) = self.terminal.clone() else {
+            return Ok(());
+        };
+        self.output_pending.extend(terminal.take_output());
+        self.flush_output(false)?;
+        if let Some(size @ [columns, rows]) = hypershell_backend_windows::console_viewport() {
+            if size != self.size && terminal.resize(rows as u16, columns as u16).is_ok() {
+                self.size = size;
+            }
+        }
+        loop {
+            if self.pending.is_empty() {
+                let Some(bytes) = self.keys.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+                    break;
+                };
+                self.pending = bytes;
+            }
+            let ready = console_input_ready(&mut self.pending);
+            if ready == 0 {
+                // Prefer queued continuations, even if output backpressure
+                // delayed this pump. Never block the output or resize paths.
+                if let Some(next) = self.keys.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                    self.pending.extend(next);
+                    continue;
+                }
+                let since = self.escape_since.get_or_insert_with(Instant::now);
+                if since.elapsed() < Duration::from_millis(100) {
+                    break;
+                }
+            }
+            self.escape_since = None;
+            let count = if ready == 0 { self.pending.len() } else { ready };
+            match terminal.write_input(&self.pending[..count]) {
+                Ok(0) => break,
+                Ok(count) => {
+                    self.pending.drain(..count);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_output(&mut self, final_chunk: bool) -> io::Result<()> {
+        // Windows Rust stdout uses WriteConsoleW. Retain incomplete UTF-8
+        // sequences across arbitrary pipe reads.
+        let count = match std::str::from_utf8(&self.output_pending) {
+            Ok(_) => self.output_pending.len(),
+            Err(error) if error.error_len().is_none() && !final_chunk => error.valid_up_to(),
+            Err(_) => self.output_pending.len(),
+        };
+        self.output
+            .write_all(String::from_utf8_lossy(&self.output_pending[..count]).as_bytes())?;
+        self.output.flush()?;
+        self.output_pending.drain(..count);
+        Ok(())
+    }
+}
+
+impl Drop for ConsoleTerminal {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::{Console::SetConsoleMode, IO::CancelSynchronousIo};
+        self.stop.store(true, Ordering::Release);
+        self.keys.take();
+        if let Some(reader) = self.reader.take() {
+            use std::os::windows::io::AsRawHandle;
+            let deadline = std::time::Instant::now() + Duration::from_millis(100);
+            while !reader.is_finished() && std::time::Instant::now() < deadline {
+                unsafe {
+                    CancelSynchronousIo(reader.as_raw_handle());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if reader.is_finished() {
+                let _ = reader.join();
+            }
+        }
+        if !self.completed && self.terminal.is_some() {
+            // A killed TUI may have left the cursor hidden or an alternate
+            // screen / mouse reporting active. Restore the caller display.
+            let _ = self.output.write_all(b"\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[?25h");
+            let _ = self.output.flush();
+        }
+        unsafe {
+            SetConsoleMode(self.input_handle as _, self.input_mode);
+            SetConsoleMode(self.output.as_raw_handle(), self.output_mode);
+        }
+    }
+}
+
+#[cfg(test)]
+mod terminal_input_tests {
+    use super::{console_input_ready, WIN32_ESCAPE};
+
+    #[test]
+    fn mouse_reports_survive_every_read_boundary() {
+        for report in ["[<35;76;21m", "[<0;51;17M", "[<64;57;15M"] {
+            for escape in [b"\x1b".as_slice(), WIN32_ESCAPE] {
+                let packet = [escape, report.as_bytes()].concat();
+                for split in 1..packet.len() {
+                    let mut input = [b"hello".as_slice(), &packet[..split]].concat();
+                    assert_eq!(console_input_ready(&mut input), 5);
+                    input.drain(..5);
+                    input.extend(&packet[split..]);
+                    assert_eq!(console_input_ready(&mut input), input.len());
+                    assert_eq!(input, format!("\x1b{report}").as_bytes());
+                }
+            }
+        }
+    }
+
+    fn encode_synthetic(bytes: &[u8]) -> Vec<u8> {
+        bytes
+            .iter()
+            .map(|b| format!("\x1b[0;0;{b};1;0;1_"))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    #[test]
+    fn fully_wrapped_mouse_report_survives_every_read_boundary() {
+        for report in [b"\x1b[<35;76;21m".as_slice(), b"\x1b[<0;51;17M", b"\x1b[<64;57;15M"] {
+            let packet = encode_synthetic(report);
+            for split in 1..packet.len() {
+                let mut input = [b"before".as_slice(), &packet[..split]].concat();
+                assert_eq!(console_input_ready(&mut input), 6);
+                input.drain(..6);
+                input.extend_from_slice(&packet[split..]);
+                input.extend_from_slice(b"after");
+                assert_eq!(console_input_ready(&mut input), input.len());
+                assert_eq!(input, [report, b"after"].concat());
+            }
+        }
+    }
+
+    #[test]
+    fn consecutive_wrapped_reports_preserve_interleaved_keys() {
+        let key = b"\x1b[65;30;97;1;0;1_";
+        let first = b"\x1b[<35;78;20m";
+        let second = b"\x1b[<0;51;17M";
+        let mut input = [
+            key.as_slice(),
+            encode_synthetic(first).as_slice(),
+            encode_synthetic(second).as_slice(),
+            key.as_slice(),
+        ]
+        .concat();
+        assert_eq!(console_input_ready(&mut input), input.len());
+        assert_eq!(input, [key.as_slice(), first, second, key].concat());
+    }
+
+    #[test]
+    fn paste_boundaries_survive_every_read_boundary() {
+        for marker in [b"[200~", b"[201~"] {
+            let raw = [b"\x1b".as_slice(), marker].concat();
+            let key_pair = [WIN32_ESCAPE, marker].concat();
+            let wrapped = encode_synthetic(&raw);
+            for packet in [&raw, &key_pair, &wrapped] {
+                for split in 1..packet.len() {
+                    let mut input = [b"hello".as_slice(), &packet[..split]].concat();
+                    assert_eq!(console_input_ready(&mut input), 5);
+                    input.drain(..5);
+                    input.extend(&packet[split..]);
+                    input.extend(" hello 你好 🌞 ".as_bytes());
+                    assert_eq!(console_input_ready(&mut input), input.len());
+                    assert_eq!(input, [raw.as_slice(), " hello 你好 🌞 ".as_bytes()].concat());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_paste_does_not_change_text_or_function_keys() {
+        let begin = b"\x1b[200~";
+        let end = b"\x1b[201~";
+        let contents = "[200~ [201~ 你好 🌞".as_bytes();
+        let function = [WIN32_ESCAPE, b"[20~"].concat();
+        let mut input = [
+            encode_synthetic(begin).as_slice(),
+            contents,
+            encode_synthetic(end).as_slice(),
+            &function,
+        ]
+        .concat();
+        assert_eq!(console_input_ready(&mut input), input.len());
+        assert_eq!(input, [begin.as_slice(), contents, end, &function].concat());
+    }
+
+    #[test]
+    fn unrelated_win32_input_is_preserved() {
+        let real_key = b"\x1b[65;30;97;1;0;1_";
+        for data in [
+            real_key.to_vec(),
+            encode_synthetic(b"\x1b[A"),
+            encode_synthetic(b"\x1b[<35;76m"),
+            encode_synthetic(b"[<35;76;21m"),
+            [encode_synthetic(b"\x1b"), real_key.to_vec(), encode_synthetic(b"[<35;76;21m")].concat(),
+        ] {
+            let mut pending = data.clone();
+            assert_eq!(console_input_ready(&mut pending), data.len());
+            assert_eq!(pending, data);
+        }
+    }
+
+    #[test]
+    fn unrelated_keys_and_literal_coordinates_pass_through() {
+        for text in ["abc", "[<35;76;21m", "\x1b[A", "\x1b[200~", "[<123x", "[<1;2m", "[<中文"] {
+            let mut bytes = [WIN32_ESCAPE, text.as_bytes()].concat();
+            let original = bytes.clone();
+            if text == "[<35;76;21m" {
+                bytes = text.as_bytes().to_vec();
+                assert_eq!(console_input_ready(&mut bytes), bytes.len());
+                assert_eq!(bytes, text.as_bytes());
+                continue;
+            }
+            assert_eq!(console_input_ready(&mut bytes), bytes.len());
+            assert_eq!(bytes, original);
+        }
     }
 }

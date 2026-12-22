@@ -44,7 +44,7 @@ macOS Seatbelt 内置模板仍为 5 分钟，Windows MXC 和 Legacy 内置模板
 
 升级后，Windows MXC 会执行策略声明的有限时长。即使未传 `--timeout-ms`，使用内置模板的任务运行满 120 秒也会因超时返回 124。若请求 `--timeout-ms 180000`，任务会在启动前被拒绝并返回 126。需要运行超过 120 秒时，请使用自定义模板，将 `wall_time` 调大或设为 `"unlimited"`。Windows Legacy 的[工作区排队](windows-legacy.md#workspace-admission)仍有独立的 572 秒上限。
 
-`"unlimited"` 只取消策略对任务总时长的限制。准备报告中的 `resource_budget.wall_time_ms` 为 `null`。调用方仍可通过 CLI 的 `--timeout-ms`、SDK 的 `timeout` 或 `job.run` 的 `timeout_ms` 指定单次任务时限。启动超时、主动取消和任务树回收仍然有效。常驻任务的输出按任务累计，超过捕获预算仍会终止任务。
+`"unlimited"` 只取消策略对任务总时长的限制。准备报告中的 `resource_budget.wall_time_ms` 为 `null`。调用方仍可通过 CLI 的 `--timeout-ms`、SDK 的 `timeout` 或 `job.run` 的 `timeout_ms` 指定单次任务时限。启动超时、主动取消和任务树回收仍然有效。常驻任务的输出受下文的输出预算约束。
 
 ## 字段与执行机制
 
@@ -61,6 +61,8 @@ macOS Seatbelt 内置模板仍为 5 分钟，Windows MXC 和 Legacy 内置模板
 在 `required` 模式下，已有祖先 cgroup 和调用方的权限约束继续适用。宿主委托配置由部署方管理。
 
 ## 捕获输出预算
+
+Windows Legacy 和 MXC 的交互式终端可在专用 profile 的 `[resources]` 中将 `stdout_max` 和 `stderr_max` 都设为 `"unlimited"`，取消会话累计输出上限。交互模式通过 ConPTY 转发合并后的输出。调用方仍可通过 `--max-output-bytes` 为单次运行指定合计上限。MXC 的非交互运行仍有合计预算。Legacy 继续允许非交互直出使用无限输出，捕获和回放则需要有限预算。
 
 Linux 捕获的 stdout 和 stderr 默认共享 16 MiB 的合计预算。CLI `run --max-output-bytes N` 用正整数指定本次运行的合计字节数，可以调低或调高该默认值。策略的 `stdout_max` 和 `stderr_max` 仍独立生效。超出任一预算时以 `OutputLimit` 结束任务，CLI 退出码为 125。直接写入业务文件的内容不计入捕获预算。 [CLI 运行命令](cli.md#运行命令)
 

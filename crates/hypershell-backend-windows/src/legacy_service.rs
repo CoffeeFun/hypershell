@@ -237,6 +237,7 @@ pub(crate) fn probe_infrastructure() -> io::Result<()> {
 pub(crate) fn run_legacy_trial(
     plan: &crate::legacy_trial::TrialPrepared,
     limits: crate::legacy_trial::TrialLimits,
+    terminal_input: Option<&std::sync::mpsc::Receiver<Vec<u8>>>,
     cancelled: impl Fn() -> bool,
     started: impl FnMut(u32),
     on_output: impl FnMut(bool, &[u8]) -> io::Result<()>,
@@ -249,6 +250,7 @@ pub(crate) fn run_legacy_trial(
         || running_pid(&service),
         plan,
         limits,
+        terminal_input,
         cancelled,
         started,
         on_output,

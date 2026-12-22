@@ -178,6 +178,7 @@ pub(crate) fn request(
     expected_pid: impl Fn() -> io::Result<u32>,
     plan: &TrialPrepared,
     limits: TrialLimits,
+    terminal_input: Option<&std::sync::mpsc::Receiver<Vec<u8>>>,
     cancelled: impl Fn() -> bool,
     mut started: impl FnMut(u32),
     on_output: impl FnMut(bool, &[u8]) -> io::Result<()>,
@@ -215,12 +216,16 @@ pub(crate) fn request(
         workspace: string(job.snapshot.workspace_root().as_os_str())?,
         document_hash: job.snapshot.document_hash().to_owned(),
         stdin_length: u32::try_from(input.len()).map_err(io::Error::other)?,
+        interactive: terminal_input.is_some(),
+        terminal_size: terminal_input.and_then(|_| crate::terminal::console_viewport()),
         timeout_ms: limits.wall.map(|wall| wall.as_millis() as u64),
         max_output_bytes: (limits.output != 0).then_some(limits.output as u64),
         policy_source_length: u32::try_from(policy.len()).map_err(io::Error::other)?,
         restrictions_length: u32::try_from(restrictions.len()).map_err(io::Error::other)?,
         agent_root: string(job.snapshot.context().agent_root.as_os_str())?,
-        output: if job.forward_output.is_some() {
+        output: if terminal_input.is_some() {
+            Delivery::Replay
+        } else if job.forward_output.is_some() {
             Delivery::Forward
         } else if job.stream_output {
             Delivery::Replay
@@ -246,6 +251,7 @@ pub(crate) fn request(
         reply_cap,
         QUEUE_BUDGET + crate::legacy_local_pipe::REPLY_GRACE,
         limits.wall,
+        terminal_input,
         cancelled,
         |pid| {
             observed_pid = Some(pid);
@@ -319,7 +325,8 @@ impl TrialPrepared {
         if job.snapshot.declaration().runtime.backend != "windows.legacy"
             || !job.env.is_empty()
             || job.pool.is_some()
-            || job.interactive_stdio
+            || (job.interactive_stdio
+                && (job.stdin.is_some() || job.python.is_some() || job.forward_output.is_some()))
         {
             return Err(ExecutionError::Rejected(
                 "unsupported internal Legacy run parameters".into(),
@@ -404,6 +411,7 @@ impl TrialPrepared {
         &self,
         control: &hypershell_core::backend::TaskControl,
         limits: TrialLimits,
+        terminal_input: Option<&std::sync::mpsc::Receiver<Vec<u8>>>,
         stopped: impl Fn() -> bool,
         revoked: impl Fn() -> bool,
         started: impl FnMut(u32),
@@ -413,10 +421,10 @@ impl TrialPrepared {
         use hypershell_core::{backend::TaskOutcome, execution::TerminationReason};
         let start = std::time::Instant::now();
         let outcome =
-            crate::legacy_service::run_legacy_trial(self, limits, stopped, started, on_output);
+            crate::legacy_service::run_legacy_trial(self, limits, terminal_input, stopped, started, on_output);
         let result = match outcome {
             Ok((result, usage)) => {
-                if self.job.forward_output.is_some() {
+                if terminal_input.is_some() || self.job.forward_output.is_some() {
                     control.finish_forwarding(usage);
                 }
                 result
@@ -487,12 +495,19 @@ impl hypershell_core::backend::PreparedTask for TrialPrepared {
             self.job
                 .max_output_bytes
                 .into_iter()
-                .chain([control.output_limit() as u64])
+                .chain((control.output_limit() != 0).then_some(control.output_limit() as u64))
                 .min(),
         );
+        let terminal = self.job.interactive_stdio.then(crate::terminal::Terminal::new);
+        if let Some((terminal, _)) = &terminal {
+            control.attach_terminal(terminal.clone());
+        }
         let mut stdout = CapturedStream::default();
         let mut stderr = CapturedStream::default();
         let deliver = |is_stderr, bytes: &[u8]| {
+            if let Some((terminal, _)) = &terminal {
+                return terminal.publish(bytes);
+            }
             use std::sync::mpsc::TrySendError;
             let (stream, replay) = if is_stderr {
                 (OutputStream::Stderr, &mut stderr)
@@ -525,6 +540,9 @@ impl hypershell_core::backend::PreparedTask for TrialPrepared {
         self.execute_with(
             &control,
             limits,
+            terminal
+                .as_ref()
+                .map(|(_, receiver)| receiver),
             || {
                 control.stop_reason().is_some()
                     || control
@@ -594,16 +612,6 @@ fn plan_exact(
             "Legacy workspace does not match the installed plan",
         ));
     }
-    if plan.workspace_objects.len() > legacy_acl::MAX_TARGETS {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "Legacy workspace contains {} objects; the current limit is {} (including the workspace root)",
-                plan.workspace_objects.len(),
-                legacy_acl::MAX_TARGETS,
-            ),
-        ));
-    }
     let mut saw_root = false;
     for object in &plan.workspace_objects {
         let admitted = std::iter::once(workspace)
@@ -654,6 +662,9 @@ fn plan_exact(
             return Err(refused(
                 "Legacy ACL target is not owned by its expected principal",
             ));
+        }
+        if targets.len() == legacy_acl::MAX_TARGETS {
+            return Err(refused("Legacy workspace exceeds the exact ACL change budget"));
         }
         targets.push(ExactTarget {
             expected,
@@ -1165,17 +1176,32 @@ impl<'a> TrialCoordinator<'a> {
                     .ok_or_else(|| refused("Legacy policy is missing a network declaration"))?;
                 let _static_network = ingress.open_static(program, &logon, network)?;
                 reaped = false;
+                let launch = receipt.launch(&environment, OsStr::new(&desktop.selector));
+                let limits = CaptureLimits {
+                    wall: limits.wall,
+                    stdout: limits.stdout,
+                    stderr: limits.stderr,
+                    combined: limits.output,
+                };
+                if request.interactive {
+                    return crate::legacy_run_guard::capture_terminal_job(
+                        &job,
+                        token.as_handle(),
+                        launch,
+                        limits,
+                        request.terminal_size,
+                        connection,
+                        |sender| self.installed.verify_status_peer(sender),
+                        &stopped,
+                        &mut reaped,
+                    );
+                }
                 crate::legacy_run_guard::capture_job(
                     &job,
                     token.as_handle(),
-                    receipt.launch(&environment, OsStr::new(&desktop.selector)),
+                    launch,
                     input,
-                    CaptureLimits {
-                        wall: limits.wall,
-                        stdout: limits.stdout,
-                        stderr: limits.stderr,
-                        combined: limits.output,
-                    },
+                    limits,
                     |pid| connection.trial_started(pid),
                     || {
                         stopped()
@@ -1475,6 +1501,9 @@ denylist = [['C:\fixture\payload.exe', "blocked"]]
                 job.max_output_bytes = None;
             }
             job.stream_output = false;
+            job.interactive_stdio = true;
+            runtime.prepare(&job).unwrap().discard().unwrap();
+            job.interactive_stdio = false;
             job.forward_output = Some(std::sync::mpsc::sync_channel(1).0);
             runtime.prepare(&job).unwrap().discard().unwrap();
         }

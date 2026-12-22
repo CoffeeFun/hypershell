@@ -714,13 +714,17 @@ impl Runtime {
                     .into(),
             ));
         }
-        let policy_output = if legacy {
+        let mxc = declaration.runtime.backend == "windows.mxc";
+        let windows_terminal = (legacy || mxc) && job.interactive_stdio;
+        let unbounded_mxc_stream = mxc && declaration.resources.output_budget().is_none();
+        let policy_output = if legacy || unbounded_mxc_stream {
             declaration.resources.output_budget()
         } else {
             limits.max_output_bytes()
         };
         let max_output_bytes =
             match narrow(job.max_output_bytes, policy_output, "max_output_bytes")? {
+                None if windows_terminal => 0,
                 None if !legacy => DEFAULT_MAX_OUTPUT_BYTES,
                 // Inspection never launches a workload or allocates output history.
                 None if matches!(purpose, PreparationPurpose::Inspection) => 0,
@@ -728,7 +732,7 @@ impl Runtime {
                 None if job.forward_output.is_some() => 0,
                 None => {
                     return Err(ExecutionError::Rejected(
-                        "unlimited output requires windows.legacy forward delivery".into(),
+                        "unlimited output requires an interactive Windows terminal or windows.legacy forward delivery".into(),
                     ))
                 }
                 Some(bytes) => bytes,

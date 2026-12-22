@@ -57,6 +57,10 @@ mod legacy_run_guard;
 mod legacy_run_record;
 #[cfg(windows)]
 mod peer;
+#[cfg(windows)]
+mod terminal;
+#[cfg(windows)]
+pub use terminal::console_viewport;
 // Kept disconnected from the status service until authorization and teardown are qualified.
 #[cfg(feature = "legacy-dev-trial")]
 #[cfg(windows)]
@@ -96,6 +100,8 @@ struct LaunchRequest {
     network: network_plan::LaunchNetwork,
     #[serde(default)]
     ingress: bool,
+    #[serde(default)]
+    pub terminal: bool,
     pub argv: Vec<String>,
     pub cwd: String,
     pub environment: Vec<(String, String)>,

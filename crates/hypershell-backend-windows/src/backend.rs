@@ -7,7 +7,9 @@ use super::{
     compatibility::{LEGACY_BLOCKER, LEGACY_RUNTIME_BLOCKER},
     deny_glob,
     job::Job,
-    launcher, probe_request, LaunchRequest,
+    launcher, probe_request,
+    terminal::Terminal,
+    LaunchRequest,
 };
 use hypershell_core::{
     backend::{
@@ -190,6 +192,30 @@ pub(crate) fn legacy_controls(ready: bool) -> BTreeMap<String, ControlSupport> {
 mod legacy_tests {
     use super::*;
     use hypershell_core::backend::BackendRegistry;
+
+    #[test]
+    fn conpty_output_cannot_supply_the_launcher_pid() {
+        use std::io::Write;
+        let (status, mut status_writer) = io::pipe().unwrap();
+        status_writer.write_all(&42u32.to_le_bytes()).unwrap();
+        drop(status_writer);
+        let control = Arc::new(TaskControl::new(None, 4, true));
+        let output = capture(
+            b"\0\0\0\0".as_slice(),
+            4,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(4)),
+            Arc::clone(&control),
+            OutputStream::Stdout,
+            None,
+            Some(status),
+        )
+        .join()
+        .unwrap()
+        .unwrap();
+        assert_eq!(control.started_pid(), Some(42));
+        assert_eq!(output, [0; 4]);
+    }
 
     #[test]
     fn legacy_selection_requires_a_qualified_service() {
@@ -553,7 +579,13 @@ impl WindowsBackend {
             warning: None,
             removed: Vec::new(),
         };
+        if job.interactive_stdio && (job.stdin.is_some() || job.python.is_some()) {
+            return Err(ExecutionError::Rejected(
+                "MXC terminal requires argv and live input".into(),
+            ));
+        }
         let mut request = LaunchRequest {
+            terminal: job.interactive_stdio,
             ingress: declaration
                 .network
                 .as_ref()
@@ -787,6 +819,7 @@ impl Backend for WindowsBackend {
         }
         Ok(Box::new(Prepared {
             payload,
+            interactive: job.interactive_stdio,
             job: job_object,
             managed_network,
             stdin,
@@ -804,6 +837,7 @@ impl Backend for WindowsBackend {
 struct Prepared {
     managed_network: Option<GatewayJob>,
     payload: Vec<u8>,
+    interactive: bool,
     job: Job,
     stdin: Option<Vec<u8>>,
     stdout_max: u64,
@@ -829,13 +863,19 @@ fn capture(
     budget: Arc<AtomicUsize>,
     control: Arc<TaskControl>,
     stream: OutputStream,
+    terminal: Option<Arc<Terminal>>,
+    mut status: Option<io::PipeReader>,
 ) -> thread::JoinHandle<io::Result<Vec<u8>>> {
     thread::spawn(move || {
-        // The helper's stdout starts with a PID or a launch diagnostic.
-        // Neither is workload output or counts against its byte budget.
+        // Launch status travels outside the ConPTY stream. The pipe launcher
+        // shares its stdout with status, before any workload data.
         if matches!(stream, OutputStream::Stdout) {
+            let launch: &mut dyn Read = match &mut status {
+                Some(status) => status,
+                None => &mut pipe,
+            };
             let mut pid = [0; 4];
-            if let Err(error) = pipe.read_exact(&mut pid) {
+            if let Err(error) = launch.read_exact(&mut pid) {
                 return if error.kind() == io::ErrorKind::UnexpectedEof {
                     Ok(Vec::new())
                 } else {
@@ -845,7 +885,7 @@ fn capture(
             let pid = u32::from_le_bytes(pid);
             if pid == launcher::LAUNCH_ERROR_PID {
                 let mut message = Vec::new();
-                pipe.take(launcher::LAUNCH_ERROR_MAX as u64)
+                launch.take(launcher::LAUNCH_ERROR_MAX as u64)
                     .read_to_end(&mut message)?;
                 return Err(io::Error::other(
                     String::from_utf8_lossy(&message).into_owned(),
@@ -854,13 +894,14 @@ fn capture(
             control.mark_started(pid);
         }
         let mut captured = CapturedStream::default();
+        let mut delivered = 0usize;
         let mut buffer = [0; 8192];
         loop {
             let n = pipe.read(&mut buffer)?;
             if n == 0 {
                 return Ok(captured.take_local());
             }
-            let requested = n.min(limit.saturating_sub(captured.len()));
+            let requested = n.min(limit.saturating_sub(delivered));
             let mut remaining = budget.load(Ordering::Acquire);
             loop {
                 match budget.compare_exchange_weak(
@@ -878,7 +919,13 @@ fn capture(
                 exceeded.store(true, Ordering::Release);
             }
             if keep > 0 {
-                captured.append(Some(&control), stream, &buffer[..keep]);
+                if let Some(terminal) = &terminal {
+                    terminal.publish(&buffer[..keep])?;
+                }
+                if terminal.is_none() || control.output_limit() != 0 {
+                    captured.append(Some(&control), stream, &buffer[..keep]);
+                }
+                delivered += keep;
             }
         }
     })
@@ -889,18 +936,18 @@ type PipeReader = thread::JoinHandle<io::Result<Vec<u8>>>;
 // Dropping the job may close the last pipe writers even when termination could
 // not be confirmed. Give both readers a shared grace period to collect the tail.
 // If a writer survives, cancel pending synchronous reads without blocking forever.
-fn drain_after_failure(readers: [&PipeReader; 2], grace: Duration) -> [bool; 2] {
+fn drain_after_failure(readers: [Option<&PipeReader>; 2], grace: Duration) -> [bool; 2] {
     let start = Instant::now();
     let mut incomplete = [false; 2];
     loop {
-        let pending = readers.map(|reader| !reader.is_finished());
+        let pending = readers.map(|reader| reader.is_some_and(|reader| !reader.is_finished()));
         if !pending.contains(&true) {
             break;
         }
         let elapsed = start.elapsed();
         if elapsed >= grace {
             for (i, reader) in readers.iter().enumerate() {
-                if pending[i] {
+                if let Some(reader) = reader.filter(|_| pending[i]) {
                     incomplete[i] = true;
                     // SAFETY: this is a live handle to our dedicated capture thread.
                     // Retry if cancellation raced with the next read.
@@ -942,32 +989,44 @@ impl PreparedTask for Prepared {
         }
         let started = Instant::now();
         let job = self.job;
-        let mut child = match launcher::start(&job, self.payload, &self.stdin) {
-            Ok(child) => child,
-            Err(error) => {
-                let drained = job.terminate_and_confirm(Duration::from_secs(5)).is_ok();
-                let details = finish_network(self.managed_network, drained);
-                let cleanup_completed = drained && remove_scratch(&self.scratch).is_ok();
-                return Ok(TaskOutcome {
-                    pid: None,
-                    reason: TerminationReason::RuntimeError {
-                        message: error.to_string(),
-                    },
-                    exit_code: 125,
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                    elapsed: started.elapsed(),
-                    queue_duration: Duration::ZERO,
-                    cleanup_completed,
-                    details,
-                });
+        let launcher::Started { process, stdout, stderr, status, terminal } =
+            match launcher::start(&job, self.payload, &self.stdin, self.interactive) {
+                Ok(started) => started,
+                Err(error) => {
+                    let drained = job.terminate_and_confirm(Duration::from_secs(5)).is_ok();
+                    let details = finish_network(self.managed_network, drained);
+                    let cleanup_completed = drained && remove_scratch(&self.scratch).is_ok();
+                    return Ok(TaskOutcome {
+                        pid: None,
+                        reason: TerminationReason::RuntimeError {
+                            message: error.to_string(),
+                        },
+                        exit_code: 125,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        elapsed: started.elapsed(),
+                        queue_duration: Duration::ZERO,
+                        cleanup_completed,
+                        details,
+                    });
+                }
+            };
+        let (mirror, console) = match terminal {
+            Some((mirror, console)) => {
+                control.attach_terminal(mirror.clone());
+                (Some(mirror), Some(console))
             }
+            None => (None, None),
         };
         let exceeded = Arc::new(AtomicBool::new(false));
-        let stdout = child.stdout.take().expect("launcher stdout is piped");
-        let stderr = child.stderr.take().expect("launcher stderr is piped");
-        let budget = Arc::new(AtomicUsize::new(control.output_limit()));
-        let per_stream = |limit| usize::try_from(limit).unwrap_or(usize::MAX);
+        let budget = Arc::new(AtomicUsize::new(match control.output_limit() {
+            0 => usize::MAX,
+            limit => limit,
+        }));
+        let per_stream = |limit| match limit {
+            0 => usize::MAX,
+            limit => usize::try_from(limit).unwrap_or(usize::MAX),
+        };
         let stdout = capture(
             stdout,
             per_stream(self.stdout_max),
@@ -975,15 +1034,21 @@ impl PreparedTask for Prepared {
             Arc::clone(&budget),
             Arc::clone(&control),
             OutputStream::Stdout,
+            mirror,
+            status,
         );
-        let stderr = capture(
-            stderr,
-            per_stream(self.stderr_max),
-            Arc::clone(&exceeded),
-            budget,
-            Arc::clone(&control),
-            OutputStream::Stderr,
-        );
+        let stderr = stderr.map(|stderr| {
+            capture(
+                stderr,
+                per_stream(self.stderr_max),
+                Arc::clone(&exceeded),
+                budget,
+                Arc::clone(&control),
+                OutputStream::Stderr,
+                None,
+                None,
+            )
+        });
         let mut reason = loop {
             if let Some(stop) = control.stop_reason() {
                 break match stop {
@@ -1005,12 +1070,8 @@ impl PreparedTask for Prepared {
             if exceeded.load(Ordering::Acquire) {
                 break TerminationReason::OutputLimit;
             }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    break TerminationReason::Exited {
-                        code: status.code().unwrap_or(125),
-                    };
-                }
+            match launcher::try_exit(&process) {
+                Ok(Some(code)) => break TerminationReason::Exited { code },
                 Ok(None) => {}
                 Err(_) => {
                     break TerminationReason::RuntimeError {
@@ -1018,13 +1079,23 @@ impl PreparedTask for Prepared {
                     };
                 }
             }
+            if console.as_ref().is_some_and(|console| {
+                console.input_stopped() || (control.started_pid().is_some() && stdout.is_finished())
+            }) {
+                break TerminationReason::RuntimeError {
+                    message: "MXC terminal relay stopped before workload exit".into(),
+                };
+            }
             thread::sleep(Duration::from_millis(10));
         };
         let drained = job.terminate_and_confirm(Duration::from_secs(5));
         let mut details = finish_network(self.managed_network, drained.is_ok());
         drop(job);
-        let [out_incomplete, err_incomplete] = if drained.is_err() {
-            drain_after_failure([&stdout, &stderr], Duration::from_millis(200))
+        // Reap the workload before closing ConPTY, and let the reader drain
+        // while ClosePseudoConsole runs on older Windows.
+        let console_closed = console.map_or(Ok(()), |console| console.close(&stdout));
+        let [out_incomplete, err_incomplete] = if drained.is_err() || console_closed.is_err() {
+            drain_after_failure([Some(&stdout), stderr.as_ref()], Duration::from_millis(200))
         } else {
             [false; 2]
         };
@@ -1043,14 +1114,16 @@ impl PreparedTask for Prepared {
                 .map_err(|_| io::Error::other("MXC pipe reader panicked"))?
         };
         let stdout = collect(stdout, out_incomplete);
-        let stderr = collect(stderr, err_incomplete);
+        let stderr = stderr
+            .map(|stderr| collect(stderr, err_incomplete))
+            .transpose();
         let pid = control.started_pid();
         let (stdout, launch_error) = match stdout {
             Ok(output) => (output, None),
             Err(error) if pid.is_none() => (Vec::new(), Some(error.to_string())),
             Err(error) => return Err(error.into()),
         };
-        let stderr = stderr?;
+        let stderr = stderr?.unwrap_or_default();
         if matches!(reason, TerminationReason::Exited { .. }) {
             if pid.is_none() {
                 reason = TerminationReason::RuntimeError {
@@ -1060,6 +1133,8 @@ impl PreparedTask for Prepared {
                 };
             } else if exceeded.load(Ordering::Acquire) {
                 reason = TerminationReason::OutputLimit;
+            } else if let Err(error) = &console_closed {
+                reason = TerminationReason::RuntimeError { message: error.to_string() };
             } else if let Some(error) = details["network_proxy_error"].as_str() {
                 reason = TerminationReason::RuntimeError {
                     message: format!("gateway finish failed: {error}"),
@@ -1069,7 +1144,9 @@ impl PreparedTask for Prepared {
         if out_incomplete || err_incomplete {
             details["output_drain_confirmed"] = json!(false);
         }
-        let cleanup_completed = drained.is_ok() && remove_scratch(&self.scratch).is_ok();
+        let cleanup_completed = drained.is_ok()
+            && console_closed.is_ok()
+            && remove_scratch(&self.scratch).is_ok();
         let exit_code = reason.lifecycle_exit_code();
         Ok(TaskOutcome {
             pid,
@@ -1127,7 +1204,7 @@ mod tests {
             Ok(Vec::new())
         });
         let start = Instant::now();
-        let incomplete = drain_after_failure([&complete, &stalled], Duration::from_millis(200));
+        let incomplete = drain_after_failure([Some(&complete), Some(&stalled)], Duration::from_millis(200));
         let elapsed = start.elapsed();
         release.send(()).unwrap();
         stalled.join().unwrap().unwrap();
@@ -1159,7 +1236,7 @@ mod tests {
         });
         ready.recv_timeout(Duration::from_secs(2)).unwrap();
         let other = thread::spawn(|| Ok(Vec::new()));
-        let incomplete = drain_after_failure([&blocked, &other], Duration::from_millis(50));
+        let incomplete = drain_after_failure([Some(&blocked), Some(&other)], Duration::from_millis(50));
         let stopped = blocked.is_finished();
         drop(writer);
         other.join().unwrap().unwrap();
@@ -1181,6 +1258,8 @@ mod tests {
                 Arc::clone(&budget),
                 Arc::clone(&control),
                 stream,
+                None,
+                None,
             )
             .join()
             .unwrap()

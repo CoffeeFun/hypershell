@@ -13,7 +13,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
@@ -471,11 +471,18 @@ fn launch(name: &str, upstream: &UpstreamCaBundle) -> io::Result<(Child, PipeWri
     let bootstrap = profile.dir.join("control.json");
     let bootstrap_file = fs::File::create_new(&bootstrap)?;
     for (file, access) in [(&exe, "RX"), (&bootstrap, "R")] {
-        let result = Command::new(system.join("icacls.exe"))
-            .arg(file)
-            .arg("/grant")
-            .arg(format!("*{identity}:{access}"))
-            .output()?;
+        let child = {
+            let _start = crate::launcher::START_LOCK.lock().unwrap();
+            Command::new(system.join("icacls.exe"))
+                .arg(file)
+                .arg("/grant")
+                .arg(format!("*{identity}:{access}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?
+        };
+        let result = child.wait_with_output()?;
         if !result.status.success() {
             return Err(io::Error::other("gateway file ACL failed"));
         }
