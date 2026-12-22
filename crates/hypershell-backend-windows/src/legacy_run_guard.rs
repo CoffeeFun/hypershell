@@ -64,6 +64,8 @@ impl RegisteredLegacyRun<'_> {
             on_start,
             cancelled,
             &mut false,
+            false,
+            |_| Ok(()),
         );
         self.guard.finish(REAP_BUDGET)?;
         result
@@ -152,6 +154,49 @@ fn collect_ready(
     Ok(keep < read)
 }
 
+const READY_BUDGET: Duration = Duration::from_secs(30);
+
+fn take_ready_line(output: &mut Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+    let Some(end) = output.iter().position(|&byte| byte == b'\n') else {
+        if output.strip_suffix(b"\r").unwrap_or(output).len()
+            > crate::legacy_run_request::MAX_READY_LINE
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Legacy ready line exceeds its limit",
+            ));
+        }
+        return Ok(None);
+    };
+    let mut line = output.drain(..=end).collect::<Vec<_>>();
+    line.pop();
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.is_empty() || line.len() > crate::legacy_run_request::MAX_READY_LINE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Legacy ready line is empty or too long",
+        ));
+    }
+    Ok(Some(line))
+}
+
+fn trim_tail(output: &mut Vec<u8>, limit: usize) {
+    if output.len() > limit {
+        output.drain(..output.len() - limit);
+    }
+}
+
+// One bounded read per stream per turn. An always-busy producer must not
+// prevent a cancellation check. Report progress even when the tail is full.
+fn drain_tail(reader: &mut File, output: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
+    let mut remaining = usize::MAX;
+    collect_ready(reader, output, usize::MAX, &mut remaining)?;
+    trim_tail(output, limit);
+    Ok(remaining != usize::MAX)
+}
+
 // Capture owns the task's pipes. The caller confirms reap before the final drain.
 fn capture_process(
     child: &StartedProcess,
@@ -161,6 +206,8 @@ fn capture_process(
     limits: CaptureLimits,
     mut cancelled: impl FnMut() -> bool,
     reap: impl FnOnce() -> io::Result<()>,
+    want_ready: bool,
+    mut on_ready: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<CapturedRun> {
     let legacy_launch::HostStdio {
         mut stdin,
@@ -176,6 +223,7 @@ fn capture_process(
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut remaining = limits.combined;
+    let mut ready_done = !want_ready;
     let capture: io::Result<CapturedExit> = (|| {
         writer
             .as_ref()
@@ -187,10 +235,25 @@ fn capture_process(
             if limits.wall.is_some_and(|wall| start.elapsed() >= wall) {
                 return Ok(CapturedExit::Timeout);
             }
-            if collect_ready(&mut stdout, &mut out, limits.stdout, &mut remaining)?
+            if want_ready && !ready_done && start.elapsed() >= READY_BUDGET {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Legacy ready line timed out",
+                ));
+            }
+            if ready_done && want_ready {
+                drain_tail(&mut stdout, &mut out, limits.stdout)?;
+                drain_tail(&mut stderr, &mut err, limits.stderr)?;
+            } else if collect_ready(&mut stdout, &mut out, limits.stdout, &mut remaining)?
                 | collect_ready(&mut stderr, &mut err, limits.stderr, &mut remaining)?
             {
                 return Ok(CapturedExit::OutputLimit);
+            }
+            if !ready_done {
+                if let Some(line) = take_ready_line(&mut out)? {
+                    on_ready(&line)?;
+                    ready_done = true;
+                }
             }
             if let Some(code) = child.wait(Duration::ZERO)? {
                 // Reap descendants immediately; an inherited writer can
@@ -207,16 +270,38 @@ fn capture_process(
         // the residual buffered bytes without a blocking read.
         loop {
             let lengths = (out.len(), err.len());
-            if collect_ready(&mut stdout, &mut out, limits.stdout, &mut remaining)?
+            if ready_done && want_ready {
+                let progress = drain_tail(&mut stdout, &mut out, limits.stdout)?
+                    | drain_tail(&mut stderr, &mut err, limits.stderr)?;
+                if !progress {
+                    break;
+                }
+                continue;
+            } else if collect_ready(&mut stdout, &mut out, limits.stdout, &mut remaining)?
                 | collect_ready(&mut stderr, &mut err, limits.stderr, &mut remaining)?
             {
                 status = CapturedExit::OutputLimit;
                 break;
             }
+            if !ready_done {
+                if let Some(line) = take_ready_line(&mut out)? {
+                    on_ready(&line)?;
+                    ready_done = true;
+                }
+            }
             if lengths == (out.len(), err.len()) {
                 break;
             }
         }
+    }
+    if let (true, false, CapturedExit::Exited(code)) = (want_ready, ready_done, &status) {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "Legacy payload exited before publishing a ready line (exit {code}, {})",
+                startup_failure(&err)
+            ),
+        ));
     }
     if let Ok(writer) = writer {
         // Normally reaping closes every reader and the writer exits.
@@ -235,12 +320,46 @@ fn capture_process(
             .join()
             .map_err(|_| io::Error::other("Legacy stdin worker failed"))??;
     }
+    if want_ready {
+        if !ready_done {
+            // A partial handshake can contain a secret even without a newline.
+            out.clear();
+            err.clear();
+        }
+        trim_tail(&mut err, limits.combined.min(limits.stderr));
+        trim_tail(
+            &mut out,
+            limits.combined.saturating_sub(err.len()).min(limits.stdout),
+        );
+    }
     Ok(CapturedRun {
         pid: child.id(),
         status,
         stdout: out,
         stderr: err,
     })
+}
+
+// A partial handshake or a child diagnostic can contain secrets. Only
+// communicate fixed labels and the process exit status to the caller.
+fn startup_failure(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let last = text.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("");
+    let labels = [
+        "os error 5)", "os error 2)", "os error 3)", "os error 32)", "os error 10013)",
+        "directory", "config", "permission", "denied", "profile", "sqlite", "storage",
+        "open", "file", "database", "key", "missing", "path", "system", "startup",
+        "lock", "plugin", "initialize", "invalid", "failed", "provider", "runtime",
+        "db", "bind", "tcp", "socket", "workspace", "core", "load", "security", "secret",
+        "credential", "directory", "create", "access", "not found", "unsupported",
+        "error", "panic", "thread", "network", "home", "service", "log", "data",
+        "identity", "sandbox", "cache", "cannot", "refused", "http", "write", "read",
+        "start", "agent", "pid", "session", "migration", "model", "timeout", "platform",
+        "command", "privilege", "settings", "parent", "operation", " unavailable",
+    ];
+    let matched: Vec<_> = labels.into_iter().filter(|s| last.contains(s)).collect();
+    if matched.is_empty() { format!("unclassified, {} stderr bytes", stderr.len()) }
+    else { matched.join(" ") }
 }
 
 pub(crate) const REAP_BUDGET: Duration = Duration::from_secs(5);
@@ -255,6 +374,8 @@ pub(crate) fn capture_job(
     on_start: impl FnOnce(u32) -> io::Result<()>,
     mut cancelled: impl FnMut() -> bool,
     reaped: &mut bool,
+    want_ready: bool,
+    on_ready: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<CapturedRun> {
     let mut reap = || {
         job.terminate_and_confirm(REAP_BUDGET)?;
@@ -293,10 +414,17 @@ pub(crate) fn capture_job(
         reap()?;
         return Err(error);
     }
-    capture_process(&child, host, start, input, limits, cancelled, reap)
+    capture_process(
+        &child, host, start, input, limits, cancelled, reap, want_ready, on_ready,
+    )
 }
 
 impl<'a> LegacyRunLease<'a> {
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn service_ingress(&self) -> crate::legacy_network::ServiceIngress {
+        self.fence.service_ingress()
+    }
+
     /// Flush the full recovery record, install the fence, then change ACLs.
     /// Incomplete admission keeps the durable marker for trusted recovery.
     pub(crate) fn arm(
@@ -440,5 +568,103 @@ impl Drop for LegacyRunGuard<'_> {
         if self.lease.files.is_some() && self.job.terminate_and_confirm(REAP_BUDGET).is_ok() {
             let _ = self.lease.restore_after_reap();
         }
+    }
+}
+
+#[cfg(test)]
+mod ready_line_tests {
+    use super::*;
+
+    #[test]
+    fn service_capture_publishes_once_drains_both_pipes_and_bounds_the_total() {
+        use std::process::{Command, Stdio};
+        let pipes = legacy_launch::WorkloadPipes::new().unwrap();
+        let ends = pipes.workload();
+        let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        // Use real Windows anonymous pipes. No sandbox or elevated token needed.
+        let mut child = Command::new(shell)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::WriteLine('first-line'); [Console]::Out.Flush(); \
+                 [Console]::Write('a' * 65536); [Console]::Error.Write('b' * 128); exit 0",
+            ])
+            .stdin(Stdio::from(ends.stdin.try_clone_to_owned().unwrap()))
+            .stdout(Stdio::from(ends.stdout.try_clone_to_owned().unwrap()))
+            .stderr(Stdio::from(ends.stderr.try_clone_to_owned().unwrap()))
+            .spawn()
+            .unwrap();
+        let process = StartedProcess::from_test_child(&child).unwrap();
+        let mut notices = Vec::new();
+        let result = capture_process(
+            &process,
+            pipes.into_host(),
+            Instant::now(),
+            Vec::new(),
+            CaptureLimits {
+                wall: Some(Duration::from_secs(15)),
+                stdout: 16384,
+                stderr: 16384,
+                combined: 16384,
+            },
+            || false,
+            || {
+                if child.try_wait()?.is_none() {
+                    child.kill()?;
+                }
+                child.wait().map(|_| ())
+            },
+            true,
+            |line| {
+                assert_eq!(process.wait(Duration::ZERO)?, None);
+                notices.push(line.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(result.status, CapturedExit::Exited(0));
+        assert_eq!(notices, [b"first-line".to_vec()]);
+        assert_eq!(result.stdout, vec![b'a'; 16384 - 128]);
+        assert_eq!(result.stderr, vec![b'b'; 128]);
+    }
+
+    #[test]
+    fn take_ready_line_strips_crlf_and_keeps_the_remaining_bytes() {
+        let mut output = b"{\"type\":\"ready\"}\r\nlater".to_vec();
+        let line = take_ready_line(&mut output).unwrap().unwrap();
+        assert_eq!(line, b"{\"type\":\"ready\"}");
+        assert_eq!(output, b"later");
+    }
+
+    #[test]
+    fn take_ready_line_waits_for_a_newline_and_rejects_oversize_or_empty() {
+        let mut pending = b"partial".to_vec();
+        assert!(take_ready_line(&mut pending).unwrap().is_none());
+        let mut empty = b"\n".to_vec();
+        assert!(take_ready_line(&mut empty).is_err());
+        let mut oversize = vec![b'a'; crate::legacy_run_request::MAX_READY_LINE + 1];
+        assert!(take_ready_line(&mut oversize).is_err());
+    }
+
+    #[test]
+    fn maximum_line_may_split_before_lf() {
+        let mut buffer = vec![b'x'; crate::legacy_run_request::MAX_READY_LINE];
+        buffer.push(b'\r');
+        assert_eq!(take_ready_line(&mut buffer).unwrap(), None);
+        buffer.extend(b"\nrest");
+        assert_eq!(
+            take_ready_line(&mut buffer).unwrap().unwrap().len(),
+            crate::legacy_run_request::MAX_READY_LINE
+        );
+        assert_eq!(buffer, b"rest");
+    }
+
+    #[test]
+    fn diagnostic_tail_keeps_only_the_newest_bytes() {
+        let mut output = b"abcdef".to_vec();
+        trim_tail(&mut output, 3);
+        assert_eq!(output, b"def");
     }
 }

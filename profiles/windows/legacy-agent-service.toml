@@ -1,0 +1,181 @@
+version = 1
+
+[metadata]
+name = "windows-legacy-core"
+description = "Windows Legacy service host: unlimited wall time; direct network denied; system DNS inherited"
+labels = ["windows", "agent"]
+owner = "hypershell"
+
+[runtime]
+backend = "windows.legacy"
+minimum_boundary = "process"
+on_unsupported = "fail"
+required_controls = ["identity", "windows.legacy.workspace_acl", "windows.legacy.direct_network"]
+preferred_backends = []
+
+[identity]
+mode = "unprivileged"
+clear_environment = true
+inherit_environment = ["SystemRoot"]
+working_directory = "${WORKSPACE}"
+
+[identity.environment]
+LOCALAPPDATA = "${SANDBOX_TMP}"
+TEMP = "${SANDBOX_TMP}"
+TMP = "${SANDBOX_TMP}"
+
+[filesystem]
+read_only = []
+read_only_if_exists = [
+    "${WORKSPACE}/.agents",
+    "${WORKSPACE}/.codex",
+]
+read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
+deny = []
+
+[network]
+ingress_default = "deny"
+dns = "inherit"
+
+[network.egress]
+default = "deny"
+allow = []
+
+[network.tls]
+mode = "passthrough"
+
+[network.http]
+rules = []
+
+[resources]
+wall_time = "unlimited"
+stdout_max = "1MiB"
+stderr_max = "1MiB"
+
+[execution]
+process_model = "fresh"
+
+[exec_rules]
+default = "allow"
+allowlist = []
+denylist = [
+    # Direct command arguments. Bare executables match by file name.
+    ["git", "credential", "fill", "*"],
+    ["git.exe", "credential", "fill", "*"],
+    ["git", "credential", "approve", "*"],
+    ["git.exe", "credential", "approve", "*"],
+    ["git", "credential", "reject", "*"],
+    ["git.exe", "credential", "reject", "*"],
+    ["git", "credential-cache", "store", "*"],
+    ["git.exe", "credential-cache", "store", "*"],
+    ["git", "reset", "--hard", "*"],
+    ["git.exe", "reset", "--hard", "*"],
+    ["git", "clean", "-fdx", "*"],
+    ["git.exe", "clean", "-fdx", "*"],
+    ["git", "stash", "drop", "*"],
+    ["git.exe", "stash", "drop", "*"],
+    ["git", "stash", "clear"],
+    ["git.exe", "stash", "clear"],
+    ["terraform", "destroy", "*"],
+    ["terragrunt", "destroy", "*"],
+    ["pulumi", "destroy", "*"],
+    ["cdk", "destroy", "*"],
+    ["terraform.exe", "destroy", "*"],
+    ["terragrunt.exe", "destroy", "*"],
+    ["pulumi.exe", "destroy", "*"],
+    ["cdk.exe", "destroy", "*"],
+    ["cmd", "/c", "echo hi"],
+    ["cmd", "/c", "echo", "hi"],
+    ["cmd.exe", "/c", "echo hi"],
+    ["cmd.exe", "/c", "echo", "hi"],
+    ["cmd", "/c", "rmdir"],
+    ["cmd.exe", "/c", "rmdir"],
+
+    # Fixed Bash -c and -lc script arguments.
+    ["bash", "-c", "cmd /c echo hi"],
+    ["bash.exe", "-c", "cmd /c echo hi"],
+    ["bash", "-c", "cmd /c rmdir"],
+    ["bash.exe", "-c", "cmd /c rmdir"],
+    ["bash", "-c", "git credential fill"],
+    ["bash.exe", "-c", "git credential fill"],
+    ["bash", "-c", "git credential approve"],
+    ["bash.exe", "-c", "git credential approve"],
+    ["bash", "-c", "git credential reject"],
+    ["bash.exe", "-c", "git credential reject"],
+    ["bash", "-c", "git credential-cache store"],
+    ["bash.exe", "-c", "git credential-cache store"],
+    ["bash", "-c", "git reset --hard"],
+    ["bash.exe", "-c", "git reset --hard"],
+    ["bash", "-c", "git clean -fdx"],
+    ["bash.exe", "-c", "git clean -fdx"],
+    ["bash", "-c", "git stash drop"],
+    ["bash.exe", "-c", "git stash drop"],
+    ["bash", "-c", "git stash clear"],
+    ["bash.exe", "-c", "git stash clear"],
+    ["bash", "-c", "terraform destroy"],
+    ["bash.exe", "-c", "terraform destroy"],
+    ["bash", "-c", "terragrunt destroy"],
+    ["bash.exe", "-c", "terragrunt destroy"],
+    ["bash", "-c", "pulumi destroy"],
+    ["bash.exe", "-c", "pulumi destroy"],
+    ["bash", "-c", "cdk destroy"],
+    ["bash.exe", "-c", "cdk destroy"],
+    ["bash", "-lc", "cmd /c echo hi"],
+    ["bash.exe", "-lc", "cmd /c echo hi"],
+    ["bash", "-lc", "cmd /c rmdir"],
+    ["bash.exe", "-lc", "cmd /c rmdir"],
+    ["bash", "-lc", "git credential fill"],
+    ["bash.exe", "-lc", "git credential fill"],
+    ["bash", "-lc", "git credential approve"],
+    ["bash.exe", "-lc", "git credential approve"],
+    ["bash", "-lc", "git credential reject"],
+    ["bash.exe", "-lc", "git credential reject"],
+    ["bash", "-lc", "git credential-cache store"],
+    ["bash.exe", "-lc", "git credential-cache store"],
+    ["bash", "-lc", "git reset --hard"],
+    ["bash.exe", "-lc", "git reset --hard"],
+    ["bash", "-lc", "git clean -fdx"],
+    ["bash.exe", "-lc", "git clean -fdx"],
+    ["bash", "-lc", "git stash drop"],
+    ["bash.exe", "-lc", "git stash drop"],
+    ["bash", "-lc", "git stash clear"],
+    ["bash.exe", "-lc", "git stash clear"],
+    ["bash", "-lc", "terraform destroy"],
+    ["bash.exe", "-lc", "terraform destroy"],
+    ["bash", "-lc", "terragrunt destroy"],
+    ["bash.exe", "-lc", "terragrunt destroy"],
+    ["bash", "-lc", "pulumi destroy"],
+    ["bash.exe", "-lc", "pulumi destroy"],
+    ["bash", "-lc", "cdk destroy"],
+    ["bash.exe", "-lc", "cdk destroy"],
+
+    # Fixed PowerShell -Command script arguments.
+    ["powershell", "*", "-Command", "cmd /c echo hi"],
+    ["powershell.exe", "*", "-Command", "cmd /c echo hi"],
+    ["powershell", "*", "-Command", "cmd /c rmdir"],
+    ["powershell.exe", "*", "-Command", "cmd /c rmdir"],
+    ["powershell", "*", "-Command", "git credential fill"],
+    ["powershell.exe", "*", "-Command", "git credential fill"],
+    ["powershell", "*", "-Command", "git credential approve"],
+    ["powershell.exe", "*", "-Command", "git credential approve"],
+    ["powershell", "*", "-Command", "git credential reject"],
+    ["powershell.exe", "*", "-Command", "git credential reject"],
+    ["powershell", "*", "-Command", "git credential-cache store"],
+    ["powershell.exe", "*", "-Command", "git credential-cache store"],
+    ["powershell", "*", "-Command", "git reset --hard"],
+    ["powershell.exe", "*", "-Command", "git reset --hard"],
+    ["powershell", "*", "-Command", "git clean -fdx"],
+    ["powershell.exe", "*", "-Command", "git clean -fdx"],
+    ["powershell", "*", "-Command", "git stash drop"],
+    ["powershell.exe", "*", "-Command", "git stash drop"],
+    ["powershell", "*", "-Command", "git stash clear"],
+    ["powershell.exe", "*", "-Command", "git stash clear"],
+    ["powershell", "*", "-Command", "terraform destroy"],
+    ["powershell.exe", "*", "-Command", "terraform destroy"],
+    ["powershell", "*", "-Command", "terragrunt destroy"],
+    ["powershell.exe", "*", "-Command", "terragrunt destroy"],
+    ["powershell", "*", "-Command", "pulumi destroy"],
+    ["powershell.exe", "*", "-Command", "pulumi destroy"],
+    ["powershell", "*", "-Command", "cdk destroy"],
+    ["powershell.exe", "*", "-Command", "cdk destroy"],
+]

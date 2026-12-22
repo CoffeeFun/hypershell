@@ -1,7 +1,9 @@
 //! Windows foreground execution through the shared runtime.
 
 use crate::{audit::Audit, platform, profile, run_diagnostics};
-use hypershell_core::execution::{ExecutionBackend, ExecutionError, JobSpec, TerminationReason};
+use hypershell_core::execution::{
+    ExecutionBackend, ExecutionError, JobHandle, JobSpec, TerminationReason,
+};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Read, Write},
@@ -10,15 +12,17 @@ use std::{
     process::ExitCode,
     ptr,
     sync::{
-        Arc,
         atomic::{AtomicBool, Ordering},
+        Arc,
     },
     time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::ERROR_INVALID_HANDLE,
-    Globalization::{CP_OEMCP, MultiByteToWideChar},
-    System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, GetConsoleMode, SetConsoleCtrlHandler},
+    Globalization::{MultiByteToWideChar, CP_OEMCP},
+    Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
+    System::Console::{GetConsoleMode, SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT},
+    System::Pipes::PeekNamedPipe,
 };
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -131,11 +135,53 @@ fn write_workload_output(mut output: impl Write + AsRawHandle, bytes: &[u8]) -> 
     output.flush()
 }
 
+fn is_pipe(stream: &impl AsRawHandle) -> bool {
+    // SAFETY: the borrowed stream owns the handle for this call.
+    unsafe { GetFileType(stream.as_raw_handle()) == FILE_TYPE_PIPE }
+}
+
+fn launcher_disconnected() -> bool {
+    // A service launcher can hold an otherwise unused stdin pipe open as
+    // its lifetime signal. This is never forwarded to the payload.
+    let stdin = io::stdin();
+    let mut available = 0;
+    // SAFETY: stdin is live and available points to a writable DWORD.
+    unsafe {
+        PeekNamedPipe(
+            stdin.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            &mut available,
+            ptr::null_mut(),
+        ) == 0
+            || available != 0
+    }
+}
+
+fn publish_ready(handle: &JobHandle) -> io::Result<bool> {
+    let Some(line) = handle.take_ready_stdout_line() else {
+        return Ok(false);
+    };
+    let pid = handle
+        .pid()
+        .ok_or_else(|| io::Error::other("missing Legacy payload PID"))?;
+    // Keep stdout compatible with the payload's one-line protocol. The PID
+    // comes from the authenticated broker, independent of the payload JSON.
+    writeln!(io::stderr().lock(), "hypershell: ready-pid={pid}")?;
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&line)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(true)
+}
+
 pub fn run(
     selector: Option<&OsStr>,
     options: &profile::Options,
     cwd: Option<&Path>,
     stdin: bool,
+    ready_stdout_line: bool,
     workspace_defaulted: bool,
     argv: Vec<OsString>,
     audit_log: Option<&Path>,
@@ -159,9 +205,19 @@ pub fn run(
             return Ok(ExitCode::from(126));
         }
     };
+    if ready_stdout_line && stdin {
+        eprintln!("hypershell: --ready-stdout-line cannot be combined with --stdin");
+        return Ok(ExitCode::from(2));
+    }
+    if ready_stdout_line && !is_pipe(&io::stdout()) {
+        eprintln!("hypershell: --ready-stdout-line requires a private stdout pipe");
+        return Ok(ExitCode::from(2));
+    }
+    let watch_launcher = ready_stdout_line && is_pipe(&io::stdin());
     let mut job = JobSpec::new(Arc::new(snapshot), argv);
     job.timeout = options.timeout_ms.map(Duration::from_millis);
     job.max_output_bytes = options.max_output_bytes;
+    job.ready_stdout_line = ready_stdout_line;
     if stdin {
         const LIMIT: usize = 1024 * 1024;
         let mut bytes = Vec::new();
@@ -216,8 +272,14 @@ pub fn run(
         }
         let handle = runtime.execute(prepared).map_err(io::Error::other)?;
         let mut cancellation_requested = false;
+        let mut ready_written = false;
         let result = loop {
-            if !cancellation_requested && interrupted_signal() != 0 {
+            if ready_stdout_line && !ready_written && !cancellation_requested {
+                ready_written = publish_ready(&handle)?;
+            }
+            if !cancellation_requested
+                && (interrupted_signal() != 0 || (watch_launcher && launcher_disconnected()))
+            {
                 runtime
                     .terminate(handle.id(), TerminationReason::Killed)
                     .map_err(io::Error::other)?;
@@ -228,9 +290,25 @@ pub fn run(
                 outcome => break outcome.map_err(io::Error::other)?,
             }
         };
+        if ready_stdout_line && !ready_written && !cancellation_requested {
+            ready_written = publish_ready(&handle)?;
+        }
         audit.exited(&job.snapshot, &result)?;
-        write_workload_output(io::stdout().lock(), &result.stdout)?;
-        write_workload_output(io::stderr().lock(), &result.stderr)?;
+        if ready_stdout_line && !ready_written {
+            eprintln!("hypershell: payload exited before publishing a ready line");
+            run_diagnostics::write_termination(&mut io::stderr().lock(), &result)?;
+            return Ok(ExitCode::from(if cancellation_requested {
+                130
+            } else if result.exit_code == 0 {
+                125
+            } else {
+                cli_exit_status(result.exit_code)
+            }));
+        }
+        if !ready_stdout_line {
+            write_workload_output(io::stdout().lock(), &result.stdout)?;
+            write_workload_output(io::stderr().lock(), &result.stderr)?;
+        }
         run_diagnostics::write_termination(&mut io::stderr().lock(), &result)?;
         let code = if cancellation_requested {
             130
@@ -261,7 +339,11 @@ mod tests {
 // process exit status has a zero low byte (for example, 0xffff0000).
 fn cli_exit_status(status: i32) -> u8 {
     let code = status as u8;
-    if status != 0 && code == 0 { 1 } else { code }
+    if status != 0 && code == 0 {
+        1
+    } else {
+        code
+    }
 }
 
 #[cfg(test)]

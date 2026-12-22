@@ -76,6 +76,9 @@ mod legacy_service;
 mod legacy_token;
 #[cfg(feature = "legacy-dev-trial")]
 #[cfg(windows)]
+mod legacy_service_config;
+#[cfg(feature = "legacy-dev-trial")]
+#[cfg(windows)]
 mod legacy_trial;
 #[cfg(windows)]
 mod python;

@@ -41,6 +41,12 @@ const STATUS: &[u8; 8] = b"HSLSTA1\0";
 const SCOPED_PROBE: &[u8; 8] = b"HSLPRB2\0";
 #[cfg(feature = "legacy-dev-trial")]
 const SCOPED_READY: &[u8; 8] = b"HSLRDY2\0";
+#[cfg(feature = "legacy-dev-trial")]
+const READY_PROBE: &[u8; 8] = b"HSLPRB3\0";
+#[cfg(feature = "legacy-dev-trial")]
+const READY_CAPABLE: &[u8; 8] = b"HSLRDY3\0";
+#[cfg(feature = "legacy-dev-trial")]
+const READY_NOTICE: &[u8; 8] = b"HSLRDY1\0";
 const RUN_UNAVAILABLE: &[u8; 8] = b"HSLNRU1\0";
 #[cfg(not(feature = "legacy-dev-trial"))]
 const CALLER_ACCESS: u32 = 0x120083;
@@ -65,7 +71,12 @@ pub(crate) enum Request {
     Status,
     #[cfg(feature = "legacy-dev-trial")]
     ScopedProbe,
-    Run(legacy_run_request::RunIntent),
+    Run {
+        intent: legacy_run_request::RunIntent,
+        ready_stdout_line: bool,
+    },
+    #[cfg(feature = "legacy-dev-trial")]
+    ReadyProbe,
 }
 
 fn decode_request(message: &[u8]) -> io::Result<Request> {
@@ -73,10 +84,17 @@ fn decode_request(message: &[u8]) -> io::Result<Request> {
     if message == SCOPED_PROBE {
         return Ok(Request::ScopedProbe);
     }
+    #[cfg(feature = "legacy-dev-trial")]
+    if message == READY_PROBE {
+        return Ok(Request::ReadyProbe);
+    }
     if message == HELLO {
         Ok(Request::Status)
     } else {
-        legacy_run_request::decode(message).map(Request::Run)
+        legacy_run_request::decode_run(message).map(|(intent, ready_stdout_line)| Request::Run {
+            intent,
+            ready_stdout_line,
+        })
     }
 }
 
@@ -193,7 +211,7 @@ impl LocalPipe {
     ) -> io::Result<(AuthenticatedPeer, legacy_run_request::RunIntent)> {
         let (peer, request) = self.receive_request(budget)?;
         match request {
-            Request::Run(intent) => Ok((peer, intent)),
+            Request::Run { intent, .. } => Ok((peer, intent)),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "expected Legacy run request",
@@ -272,6 +290,11 @@ impl LocalPipe {
         self.reply(SCOPED_READY, budget)
     }
 
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn reply_ready_capable(&self, budget: Duration) -> io::Result<()> {
+        self.reply(READY_CAPABLE, budget)
+    }
+
     pub(crate) fn reply_run_unavailable(&self, budget: Duration) -> io::Result<()> {
         self.reply(RUN_UNAVAILABLE, budget)
     }
@@ -299,6 +322,20 @@ impl LocalPipe {
         let mut notice = *b"HSLPID1\0\0\0\0\0";
         notice[8..12].copy_from_slice(&pid.to_le_bytes());
         self.write_trial_frame(&notice, Instant::now(), Duration::from_secs(1))
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn trial_ready(&self, line: &[u8]) -> io::Result<()> {
+        if line.is_empty() || line.len() > legacy_run_request::MAX_READY_LINE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Legacy ready line exceeds its limit",
+            ));
+        }
+        let mut notice = Vec::with_capacity(READY_NOTICE.len() + line.len());
+        notice.extend_from_slice(READY_NOTICE);
+        notice.extend_from_slice(line);
+        self.write_trial_frame(&notice, Instant::now(), Duration::from_secs(2))
     }
 
     #[cfg(feature = "legacy-dev-trial")]
@@ -535,6 +572,25 @@ pub(crate) fn query_scoped_ready(expected_pid: impl Fn() -> io::Result<u32>) -> 
 }
 
 #[cfg(feature = "legacy-dev-trial")]
+pub(crate) fn query_ready_capable(expected_pid: impl Fn() -> io::Result<u32>) -> io::Result<()> {
+    let result = exchange_at(
+        PIPE,
+        expected_pid,
+        READY_PROBE,
+        READY_CAPABLE.len(),
+        Duration::from_secs(2),
+    )?;
+    if result == READY_CAPABLE {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Legacy service does not support one-shot ready notification",
+        ))
+    }
+}
+
+#[cfg(feature = "legacy-dev-trial")]
 pub(crate) const REPLY_GRACE: Duration = Duration::from_secs(23);
 
 #[cfg(feature = "legacy-dev-trial")]
@@ -557,6 +613,8 @@ pub(crate) fn call_trial(
     wall: Option<Duration>,
     cancelled: impl Fn() -> bool,
     mut started: impl FnMut(u32),
+    ready: bool,
+    mut on_ready: impl FnMut(&[u8]),
 ) -> io::Result<Vec<u8>> {
     use windows_sys::Win32::System::Pipes::SetNamedPipeHandleState;
     if request.len() > 4096 || input.len() > legacy_run_request::MAX_INPUT {
@@ -631,12 +689,18 @@ pub(crate) fn call_trial(
         Ok(())
     };
     let mut reported = false;
+    let mut ready_seen = false;
     let mut budget = admission_budget;
     loop {
         let mut size = [0; 4];
         read(&mut size, budget)?;
         let bytes = u32::from_le_bytes(size) as usize;
-        if bytes == 0 || bytes > max_reply {
+        let frame_limit = if ready {
+            max_reply.max(READY_NOTICE.len() + legacy_run_request::MAX_READY_LINE)
+        } else {
+            max_reply
+        };
+        if bytes == 0 || bytes > frame_limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid Legacy result frame length",
@@ -657,7 +721,29 @@ pub(crate) fn call_trial(
             // Only a verified start notice can lift the admission deadline.
             budget = after_start(receive_start.elapsed(), wall);
             started(child);
+        } else if ready && content.starts_with(READY_NOTICE) {
+            let line = &content[READY_NOTICE.len()..];
+            if !reported
+                || ready_seen
+                || line.is_empty()
+                || line.len() > legacy_run_request::MAX_READY_LINE
+                || line.contains(&b'\n')
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Legacy ready notice",
+                ));
+            }
+            ready_seen = true;
+            on_ready(line);
+        } else if bytes > max_reply {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Legacy final result exceeds its limit",
+            ));
         } else {
+            // Admission, launch and cleanup errors can precede the notice.
+            // Let the result decoder preserve their status and diagnostics.
             return Ok(content);
         }
     }
@@ -860,7 +946,15 @@ mod request_tests {
             args: vec!["有空格 的参数".into(), "".into()],
         };
         let wire = legacy_run_request::encode(&intent).unwrap();
-        assert!(matches!(decode_request(&wire).unwrap(), Request::Run(value) if value == intent));
+        assert!(matches!(
+            decode_request(&wire).unwrap(),
+            Request::Run { intent: value, ready_stdout_line: false } if value == intent
+        ));
+        let ready = legacy_run_request::encode_ready(&intent).unwrap();
+        assert!(matches!(
+            decode_request(&ready).unwrap(),
+            Request::Run { intent: value, ready_stdout_line: true } if value == intent
+        ));
         assert!(decode_request(&wire[..wire.len() - 1]).is_err());
     }
 }

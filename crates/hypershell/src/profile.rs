@@ -51,6 +51,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
         "windows-legacy",
         include_str!("../../../profiles/windows/legacy-tool-execution.toml"),
     ),
+    (
+        "windows-legacy-core",
+        include_str!("../../../profiles/windows/legacy-agent-service.toml"),
+    ),
 ];
 
 #[cfg(windows)]

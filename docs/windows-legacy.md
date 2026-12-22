@@ -96,6 +96,50 @@ cleanup limits still apply. Use `--timeout-ms` for a single shorter run.
 An unlimited job can keep another workspace waiting until its independent
 [572-second admission deadline](#workspace-admission).
 
+### CodeAgent Core service registration
+
+A CodeAgent deployment registers the protected `codeagent.exe` image together
+with the `windows-legacy-core` policy. Add `-CodeAgent` and `-AgentService` to
+the trusted installation command. This service registration accepts only
+`codeagent.exe serve --host 127.0.0.1 --port 0` as a direct launch.
+The broker verifies protected ownership and ACLs at registration and
+launch. Service mode requires the ready option and does not accept
+payload stdin. Ordinary registrations retain batch capture. The host TUI
+is not a Legacy entry. Use `--ready-stdout-line` so the launcher can read the
+Core handshake while the job is still running. See
+[examples/codeagent](../examples/codeagent/README.md).
+
+The service profile uses unlimited wall time. After the ready line, Legacy
+keeps draining both streams and retains a bounded tail within the
+combined budget. The CLI does not replay service output. It writes
+`hypershell: ready-pid=<pid>` to stderr before the one-line stdout
+handshake. The launcher's optional stdin pipe must remain open and
+empty for the session. Closing it cancels the service job. Reinstall to
+change the registered Core image or policy digest.
+
+In service mode only, the broker creates the protected scratch tree
+directly under pinned ProgramData. This lets Core check parent attributes
+on its way to its per-logon home without granting access to the broker's
+installation or journal. The home is temporary. In the same service mode
+the broker copies the registered caller's `.cac\settings.json` into that
+home after verifying the file owner. Core therefore sees the caller's
+model configuration without receiving access to the caller profile. The
+copy is discarded with the scratch tree.
+
+The account-wide WFP blocks remain installed. Before starting Core, the
+broker resolves the HTTPS `apiBaseUrl` values in those settings and adds
+dynamic connect permits for only those IPv4 addresses and ports, matching
+the registered image and job logon SID. Before forwarding readiness,
+the broker looks up the started PID's sole IPv4 TCP listener in the Windows
+owner table, requires an unambiguous `127.0.0.1` endpoint and checks it again
+after installing the filter. A higher-weight dynamic receive/accept permit
+in the same sublayer matches only the registered image, job logon SID,
+TCP, both loopback addresses and that local port. This is a service-only
+exception to default-deny ingress, not a client identity check: local
+clients still need the bearer token. The receive permit grants no other
+inbound access. Model egress is limited to the resolved settings endpoints.
+Both sessions close on job completion or broker process exit.
+
 ### Run with the default registration
 
 In the ordinary caller's shell, use their normal copy of the same release CLI:

@@ -81,6 +81,20 @@ mod tests {
         assert_eq!(streamed.take_local().capacity(), 0);
     }
 
+    #[test]
+    fn ready_stdout_line_is_published_once() {
+        let task = TaskControl::new(None, 10, false);
+        task.publish_ready_stdout_line(b"first".to_vec());
+        task.publish_ready_stdout_line(b"second".to_vec());
+        assert_eq!(
+            task.take_ready_stdout_line().as_deref(),
+            Some(&b"first"[..])
+        );
+        assert_eq!(task.take_ready_stdout_line(), None);
+        task.publish_ready_stdout_line(b"late".to_vec());
+        assert_eq!(task.take_ready_stdout_line(), None);
+    }
+
     struct Fake {
         descriptor: BackendDescriptor,
         filesystem: ControlSupport,
@@ -210,6 +224,10 @@ pub trait Backend: Send + Sync {
     fn supports_output_streaming(&self) -> bool {
         false
     }
+    /// Whether a job may publish one bounded stdout line before the payload exits.
+    fn supports_ready_stdout_line(&self) -> bool {
+        false
+    }
     fn probe(&self) -> Result<BackendProbe, ExecutionError>;
     /// Resource prerequisites may depend on a validated policy, never Job overrides.
     fn probe_for_policy(
@@ -325,11 +343,19 @@ pub struct TaskControl {
     timeout: Option<Duration>,
     output_limit: usize,
     interactive_stdio: bool,
+    ready_stdout_line: bool,
     stop: AtomicU8,
     signals: AtomicU8,
     pid: AtomicU32,
     terminal: Mutex<Option<Arc<dyn JobTerminal>>>,
+    ready_line: Mutex<ReadyLine>,
     pub(crate) output: Option<Box<crate::execution::LiveOutput>>,
+}
+
+enum ReadyLine {
+    Pending,
+    Published(Vec<u8>),
+    Consumed,
 }
 
 impl fmt::Debug for TaskControl {
@@ -339,6 +365,7 @@ impl fmt::Debug for TaskControl {
             .field("timeout", &self.timeout)
             .field("output_limit", &self.output_limit)
             .field("interactive_stdio", &self.interactive_stdio)
+            .field("ready_stdout_line", &self.ready_stdout_line)
             .field("has_terminal", &self.terminal.lock().is_ok())
             .finish_non_exhaustive()
     }
@@ -350,11 +377,46 @@ impl TaskControl {
             timeout,
             output_limit,
             interactive_stdio,
+            ready_stdout_line: false,
             stop: AtomicU8::new(0),
             signals: AtomicU8::new(0),
             pid: AtomicU32::new(0),
             terminal: Mutex::new(None),
+            ready_line: Mutex::new(ReadyLine::Pending),
             output: None,
+        }
+    }
+
+    pub fn request_ready_stdout_line(&mut self) {
+        self.ready_stdout_line = true;
+    }
+
+    pub fn ready_stdout_line(&self) -> bool {
+        self.ready_stdout_line
+    }
+
+    /// Publish the one-shot ready line. Later calls are ignored.
+    pub fn publish_ready_stdout_line(&self, line: Vec<u8>) {
+        let mut slot = self
+            .ready_line
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if matches!(*slot, ReadyLine::Pending) {
+            *slot = ReadyLine::Published(line);
+        }
+    }
+
+    pub fn take_ready_stdout_line(&self) -> Option<Vec<u8>> {
+        let mut slot = self
+            .ready_line
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let ReadyLine::Published(line) = &mut *slot {
+            let value = std::mem::take(line);
+            *slot = ReadyLine::Consumed;
+            Some(value)
+        } else {
+            None
         }
     }
 

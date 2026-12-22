@@ -9,15 +9,15 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::{
+    core::GUID,
     Win32::{
-        Foundation::{FWP_E_FILTER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, HANDLE, LocalFree},
+        Foundation::{LocalFree, FWP_E_FILTER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, HANDLE},
         NetworkManagement::WindowsFilteringPlatform::*,
         Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         },
         System::{Com::CoCreateGuid, Rpc::RPC_C_AUTHN_WINNT},
     },
-    core::GUID,
 };
 
 #[must_use = "dropping the fence removes its temporary WFP rules"]
@@ -243,21 +243,19 @@ impl DirectFence {
     }
 }
 
-/// Install all four account-scoped blocks or none. No endpoint exception is added.
-fn install_block(
-    account_sid: &str,
-    retained: Option<&RetainedFenceKeys>,
-) -> io::Result<DirectFence> {
-    if !account_sid.starts_with("S-1-5-21-")
-        || account_sid.split('-').count() != 8
-        || !account_sid
-            .bytes()
-            .all(|b| b == b'S' || b == b'-' || b.is_ascii_digit())
-    {
-        return Err(io::Error::other("requires an exact dedicated account SID"));
+struct Descriptor(*mut core::ffi::c_void);
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        unsafe {
+            LocalFree(self.0);
+        }
     }
+}
+
+fn user_descriptor(sid: &str) -> io::Result<(Descriptor, FWP_BYTE_BLOB)> {
     let sddl = wide(OsStr::new(&format!(
-        "D:(A;;0x{FWP_ACTRL_MATCH_FILTER:x};;;{account_sid})"
+        "D:(A;;0x{FWP_ACTRL_MATCH_FILTER:x};;;{sid})"
     )));
     let mut descriptor = null_mut();
     let mut length = 0;
@@ -273,19 +271,29 @@ fn install_block(
     {
         return Err(io::Error::last_os_error());
     }
-    struct Descriptor(*mut core::ffi::c_void);
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            unsafe {
-                LocalFree(self.0);
-            }
-        }
+    Ok((
+        Descriptor(descriptor),
+        FWP_BYTE_BLOB {
+            size: length,
+            data: descriptor.cast(),
+        },
+    ))
+}
+
+/// Install all four account-scoped blocks or none.
+fn install_block(
+    account_sid: &str,
+    retained: Option<&RetainedFenceKeys>,
+) -> io::Result<DirectFence> {
+    if !account_sid.starts_with("S-1-5-21-")
+        || account_sid.split('-').count() != 8
+        || !account_sid
+            .bytes()
+            .all(|b| b == b'S' || b == b'-' || b.is_ascii_digit())
+    {
+        return Err(io::Error::other("requires an exact dedicated account SID"));
     }
-    let _descriptor = Descriptor(descriptor);
-    let mut blob = FWP_BYTE_BLOB {
-        size: length,
-        data: descriptor.cast(),
-    };
+    let (_descriptor, mut blob) = user_descriptor(account_sid)?;
     let mut condition = FWPM_FILTER_CONDITION0 {
         fieldKey: FWPM_CONDITION_ALE_USER_ID,
         matchType: FWP_MATCH_EQUAL,
@@ -327,6 +335,10 @@ fn install_block(
                     ..Default::default()
                 };
                 filter.displayData.name = name.as_mut_ptr();
+                filter.weight = FWP_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_VALUE0_0 { uint8: 0 },
+                };
                 filter.action.r#type = FWP_ACTION_BLOCK;
                 if let Some(keys) = retained {
                     filter.filterKey = keys.filters[index];
@@ -346,6 +358,13 @@ fn install_block(
         Ok(engine)
     }
 }
+
+#[cfg(feature = "legacy-dev-trial")]
+#[path = "legacy_service_ingress.rs"]
+mod ingress;
+
+#[cfg(feature = "legacy-dev-trial")]
+pub(crate) use ingress::ServiceIngress;
 
 #[cfg(test)]
 mod tests {

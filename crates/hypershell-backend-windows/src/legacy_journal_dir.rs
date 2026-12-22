@@ -239,7 +239,7 @@ fn check_install_ace(
     }
     if kind != ACCESS_ALLOWED_ACE_TYPE || (mask & modifying != 0 && !install_sid_is_trusted(sid)) {
         return Err(denied(
-            "Legacy Git installation path allows untrusted modification",
+            "Legacy application installation path allows untrusted modification",
         ));
     }
     Ok(())
@@ -320,7 +320,9 @@ unsafe fn inspect_descriptor(
     let install = matches!(scope, AclScope::TrustedInstall { .. });
     if install {
         if !install_sid_is_trusted(owner) {
-            return Err(denied("untrusted owner on a Legacy Git installation path"));
+            return Err(denied(
+                "untrusted owner on a Legacy application installation path",
+            ));
         }
     } else if !sid_is_trusted(owner) {
         return Err(denied(
@@ -435,6 +437,19 @@ impl TrustedJournalDir {
 
     pub(crate) fn volume_serial(&self) -> u32 {
         self.identity.volume_serial
+    }
+
+    /// Use the already verified, pinned ProgramData ancestor of the installation.
+    /// No caller-provided directory or path-based reopen is allowed here.
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn program_data_anchor(&self) -> io::Result<BorrowedHandle<'_>> {
+        let path = crate::legacy_installation::program_data()?;
+        let parent = self._ancestors.iter().rev().nth(1)
+            .ok_or_else(|| denied("missing pinned ProgramData ancestor"))?;
+        if inspect_directory(parent, &path)?.volume_serial != self.volume_serial() {
+            return Err(denied("unexpected ProgramData volume"));
+        }
+        Ok(parent.as_handle())
     }
 
     #[cfg(feature = "legacy-dev-trial")]
@@ -604,7 +619,7 @@ mod tests {
         for spelling in [
             "O:BAD:(A;;FA;;;SY)(A;;0x40;;;BU)", // FILE_DELETE_CHILD
             "O:BAD:(A;;FA;;;SY)(A;;WD;;;BU)",   // WRITE_DAC
-            "O:WDD:(A;;FA;;;SY)",              // untrusted owner
+            "O:WDD:(A;;FA;;;SY)",               // untrusted owner
         ] {
             assert!(check_sddl(spelling, volume).is_err(), "{spelling}");
             assert!(check_sddl(spelling, install).is_err(), "{spelling}");

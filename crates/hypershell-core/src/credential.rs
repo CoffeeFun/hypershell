@@ -97,6 +97,7 @@ impl Resolver {
             || job.pool.is_some()
             || job.stdin.is_some()
             || job.stream_output
+            || job.ready_stdout_line
             || job
                 .argv
                 .iter()

@@ -140,24 +140,34 @@ fn serve_worker(
                 let budget = Duration::from_secs(1);
                 let _ = match request {
                     #[cfg(not(feature = "legacy-dev-trial"))]
-                    Request::Run(_) => pipe.reply_run_unavailable(budget),
+                    Request::Run { .. } => pipe.reply_run_unavailable(budget),
                     Request::Status => pipe.reply_status(budget),
                     #[cfg(feature = "legacy-dev-trial")]
                     Request::ScopedProbe if coordinator.ready() => pipe.reply_scoped_ready(budget),
                     #[cfg(feature = "legacy-dev-trial")]
                     Request::ScopedProbe => pipe.reply_run_unavailable(budget),
                     #[cfg(feature = "legacy-dev-trial")]
-                    Request::Run(intent) => {
-                        let frame = match coordinator
-                            .run(&peer, &intent, pipe, || STOP.load(Ordering::Acquire))
-                        {
-                            Ok((result, pending, queued)) => {
-                                crate::legacy_trial::reply(result, pending, queued)
-                            }
-                            Err(failure) => crate::legacy_trial::rejected_reply(failure, || {
-                                installed.cleanup_clear().unwrap_or(false)
-                            }),
-                        };
+                    Request::ReadyProbe if coordinator.ready() => pipe.reply_ready_capable(budget),
+                    #[cfg(feature = "legacy-dev-trial")]
+                    Request::ReadyProbe => pipe.reply_run_unavailable(budget),
+                    #[cfg(feature = "legacy-dev-trial")]
+                    Request::Run {
+                        intent,
+                        ready_stdout_line,
+                    } => {
+                        let frame =
+                            match coordinator.run(&peer, &intent, pipe, ready_stdout_line, || {
+                                STOP.load(Ordering::Acquire)
+                            }) {
+                                Ok((result, pending, queued)) => {
+                                    crate::legacy_trial::reply(result, pending, queued)
+                                }
+                                Err(failure) => {
+                                    crate::legacy_trial::rejected_reply(failure, || {
+                                        installed.cleanup_clear().unwrap_or(false)
+                                    })
+                                }
+                            };
                         pipe.reply_trial(&frame, Duration::from_secs(6))
                     }
                 };
@@ -240,8 +250,18 @@ pub(crate) fn run_legacy_trial(
     limits: crate::legacy_trial::TrialLimits,
     cancelled: impl Fn() -> bool,
     started: impl FnMut(u32),
+    ready: bool,
+    on_ready: impl FnMut(&[u8]),
 ) -> io::Result<crate::legacy_trial::TrialResult> {
     let service = open_service()?;
+    if ready {
+        crate::legacy_local_pipe::query_ready_capable(|| running_pid(&service)).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Legacy service does not support one-shot ready notification",
+            )
+        })?;
+    }
     crate::legacy_trial::request(
         || running_pid(&service),
         document_hash,
@@ -251,5 +271,7 @@ pub(crate) fn run_legacy_trial(
         limits,
         cancelled,
         started,
+        ready,
+        on_ready,
     )
 }

@@ -9,6 +9,8 @@ pub(crate) const MAX_MESSAGE: usize = 32 * 1024;
 const MAX_ARGS: usize = 256;
 pub(crate) const MAX_INPUT: usize = 1024 * 1024;
 const RUN: u8 = 1;
+const RUN_READY: u8 = 2;
+pub(crate) const MAX_READY_LINE: usize = 4096;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -90,13 +92,25 @@ fn validate(intent: &RunIntent) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn decode(message: &[u8]) -> io::Result<RunIntent> {
+    let (intent, ready) = decode_run(message)?;
+    if ready {
+        Err(invalid("unrecognized Legacy request type"))
+    } else {
+        Ok(intent)
+    }
+}
+
+pub(crate) fn decode_run(message: &[u8]) -> io::Result<(RunIntent, bool)> {
     if !(HEADER..=MAX_MESSAGE).contains(&message.len()) || !message.starts_with(MAGIC) {
         return Err(invalid("invalid Legacy request frame"));
     }
-    if message[MAGIC.len()] != RUN {
-        return Err(invalid("unrecognized Legacy request type"));
-    }
+    let ready = match message[MAGIC.len()] {
+        RUN => false,
+        RUN_READY => true,
+        _ => return Err(invalid("unrecognized Legacy request type")),
+    };
     let declared = u32::from_le_bytes(message[HEADER - 4..HEADER].try_into().unwrap()) as usize;
     if declared != message.len() - HEADER {
         return Err(invalid("Legacy request payload length mismatch"));
@@ -104,10 +118,18 @@ pub(crate) fn decode(message: &[u8]) -> io::Result<RunIntent> {
     let value = serde_json::from_slice(&message[HEADER..])
         .map_err(|_| invalid("invalid Legacy run fields"))?;
     validate(&value)?;
-    Ok(value)
+    Ok((value, ready))
 }
 
 pub(crate) fn encode(intent: &RunIntent) -> io::Result<Vec<u8>> {
+    encode_run(intent, false)
+}
+
+pub(crate) fn encode_ready(intent: &RunIntent) -> io::Result<Vec<u8>> {
+    encode_run(intent, true)
+}
+
+fn encode_run(intent: &RunIntent, ready: bool) -> io::Result<Vec<u8>> {
     validate(intent)?;
     let payload =
         serde_json::to_vec(intent).map_err(|_| invalid("cannot encode Legacy run fields"))?;
@@ -116,7 +138,7 @@ pub(crate) fn encode(intent: &RunIntent) -> io::Result<Vec<u8>> {
     }
     let mut message = Vec::with_capacity(HEADER + payload.len());
     message.extend_from_slice(MAGIC);
-    message.push(RUN);
+    message.push(if ready { RUN_READY } else { RUN });
     message.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     message.extend_from_slice(&payload);
     Ok(message)
@@ -163,6 +185,9 @@ mod tests {
     fn preserves_argument_boundaries_and_unicode() {
         let value = known();
         assert_eq!(decode(&encode(&value).unwrap()).unwrap(), value);
+        let ready = encode_ready(&value).unwrap();
+        assert_eq!(decode_run(&ready).unwrap(), (value, true));
+        assert!(decode(&ready).is_err());
     }
 
     #[test]
@@ -184,8 +209,9 @@ mod tests {
         long.push(b' ');
         assert!(decode(&long).is_err());
         let mut unknown = buf;
-        unknown[MAGIC.len()] += 1;
+        unknown[MAGIC.len()] = 9;
         assert!(decode(&unknown).is_err());
+        assert!(decode_run(&unknown).is_err());
         assert!(decode(&vec![0; MAX_MESSAGE + 1]).is_err());
     }
 
@@ -211,21 +237,17 @@ mod tests {
     #[test]
     fn refuses_invalid_ids_generation_and_arguments() {
         for name in ["", "../host", r"C:\host", "a.b", "-label", "Upper", "词"] {
-            assert!(
-                encode(&RunIntent {
-                    registration: name.into(),
-                    ..known()
-                })
-                .is_err()
-            );
-        }
-        assert!(
-            encode(&RunIntent {
-                generation: 0,
+            assert!(encode(&RunIntent {
+                registration: name.into(),
                 ..known()
             })
-            .is_err()
-        );
+            .is_err());
+        }
+        assert!(encode(&RunIntent {
+            generation: 0,
+            ..known()
+        })
+        .is_err());
         for args in [
             vec!["\0".into()],
             vec!["".into(); MAX_ARGS + 1],

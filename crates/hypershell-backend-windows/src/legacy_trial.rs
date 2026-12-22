@@ -180,6 +180,8 @@ pub(crate) fn request(
     limits: TrialLimits,
     cancelled: impl Fn() -> bool,
     mut started: impl FnMut(u32),
+    ready: bool,
+    mut on_ready: impl FnMut(&[u8]),
 ) -> io::Result<TrialResult> {
     let string = |s: &OsStr| {
         s.to_str()
@@ -203,9 +205,14 @@ pub(crate) fn request(
         },
     };
     let mut observed_pid = None;
+    let wire = if ready {
+        crate::legacy_run_request::encode_ready(&request)?
+    } else {
+        crate::legacy_run_request::encode(&request)?
+    };
     let result = crate::legacy_local_pipe::call_trial(
         expected_pid,
-        &crate::legacy_run_request::encode(&request)?,
+        &wire,
         input,
         HEADER + limits.output.max(512),
         QUEUE_BUDGET + crate::legacy_local_pipe::REPLY_GRACE,
@@ -215,6 +222,8 @@ pub(crate) fn request(
             observed_pid = Some(pid);
             started(pid);
         },
+        ready,
+        |line| on_ready(line),
     )?;
     decode_reply(&result, observed_pid)
 }
@@ -282,6 +291,7 @@ impl TrialPrepared {
             || !job.env.is_empty()
             || job.pool.is_some()
             || job.interactive_stdio
+            || job.stream_output
         {
             return Err(ExecutionError::Rejected(
                 "unsupported internal Legacy run parameters".into(),
@@ -364,6 +374,8 @@ impl TrialPrepared {
         stopped: impl Fn() -> bool,
         revoked: impl Fn() -> bool,
         started: impl FnMut(u32),
+        ready: bool,
+        on_ready: impl FnMut(&[u8]),
     ) -> Result<hypershell_core::backend::TaskOutcome, hypershell_core::execution::ExecutionError>
     {
         use hypershell_core::{backend::TaskOutcome, execution::TerminationReason};
@@ -376,6 +388,8 @@ impl TrialPrepared {
             limits,
             stopped,
             started,
+            ready,
+            on_ready,
         );
         let result = match outcome {
             Ok(result) => result,
@@ -448,6 +462,8 @@ impl hypershell_core::backend::PreparedTask for TrialPrepared {
                 .chain([control.output_limit() as u64])
                 .min(),
         );
+        let ready = self.job.ready_stdout_line || control.ready_stdout_line();
+        let publisher = control.clone();
         let outcome = self.execute_with(
             limits,
             || {
@@ -458,6 +474,8 @@ impl hypershell_core::backend::PreparedTask for TrialPrepared {
             },
             || control.stop_reason() == Some(TaskStop::Revoked),
             |pid| control.mark_started(pid),
+            ready,
+            |line| publisher.publish_ready_stdout_line(line.to_vec()),
         )?;
         Ok(outcome)
     }
@@ -747,7 +765,16 @@ impl<'a> TrialCoordinator<'a> {
         profile: &hypershell_core::policy::PolicyDeclaration,
     ) -> io::Result<ActiveWorkspace<'a>> {
         self.installed.recover_before_run(peer)?;
-        let plan = receipt.plan_profile(profile, self.installed.scratch_parent()?)?;
+        // Service configuration stores open each physical ancestor for
+        // FILE_READ_ATTRIBUTES. The worker must never open our journal root.
+        let install = self.installed.scratch_parent()?;
+        let plan = if profile.document_hash()
+            == crate::legacy_registration::installation_service_profile()?.document_hash()
+        {
+            receipt.plan_profile(profile, &crate::legacy_installation::program_data()?)?
+        } else {
+            receipt.plan_profile(profile, install)?
+        };
         let caller = self.installed.bound_caller_sid();
         let root = receipt.workspace();
         let workspace_id = receipt.workspace_identity();
@@ -779,6 +806,7 @@ impl<'a> TrialCoordinator<'a> {
         let words = random_cap()?;
         let namespace = crate::legacy_namespace::Namespace::begin(
             self.installed.install_root(),
+            install,
             receipt.workspace_pin(),
             root,
             root_id,
@@ -847,6 +875,7 @@ impl<'a> TrialCoordinator<'a> {
         peer: &AuthenticatedPeer,
         request: &RunIntent,
         connection: &mut LocalPipe,
+        ready_stdout_line: bool,
         stopped: impl Fn() -> bool,
     ) -> Result<(CapturedRun, bool, Duration), TrialFailure> {
         let _connection = self.reserve_connection()?;
@@ -858,6 +887,13 @@ impl<'a> TrialCoordinator<'a> {
             return Err(TrialFailure::Cancelled(Duration::ZERO));
         }
         let profile = crate::legacy_registration::profile_for_hash(&binding.document_hash)?;
+        // The client cannot select service tail capture for a normal job, or
+        // run a service as a batch job that would replay its bearer token.
+        validate_service_mode(
+            profile.document_hash(),
+            ready_stdout_line,
+            binding.stdin_length,
+        )?;
         let input = connection.receive_trial_input(binding.stdin_length as usize, |sender| {
             self.installed.verify_status_peer(sender)
         })?;
@@ -875,7 +911,7 @@ impl<'a> TrialCoordinator<'a> {
         })?;
         let mut reaped = true;
         let result = (|| {
-            let (token, scratch) = {
+            let (token, scratch, ingress) = {
                 let state = self
                     .admission
                     .lock()
@@ -886,7 +922,7 @@ impl<'a> TrialCoordinator<'a> {
                     .ok_or_else(|| io::Error::other("missing Legacy authorization"))?;
                 let token = active.lease.token(worker.as_handle())?;
                 let scratch = active.namespace.task_scratch(OsStr::new(&leaf), &logon)?;
-                (token, scratch)
+                (token, scratch, active.lease.service_ingress())
             };
             let result = (|| {
                 let desktop = Desktop::create(&logon, words)?;
@@ -894,6 +930,14 @@ impl<'a> TrialCoordinator<'a> {
                     std::env::var_os("SystemRoot").ok_or_else(|| refused("missing SystemRoot"))?;
                 let mut environment =
                     legacy_launch::private_environment(Path::new(&system), scratch.path())?;
+                let model_endpoints = if ready_stdout_line {
+                    crate::legacy_service_config::stage(
+                        scratch.path(),
+                        &self.installed.bound_caller_sid(),
+                    )?
+                } else {
+                    Vec::new()
+                };
                 if let Some(git_root) = receipt.git_root() {
                     legacy_launch::add_registered_git_environment(
                         &mut environment,
@@ -908,6 +952,16 @@ impl<'a> TrialCoordinator<'a> {
                     binding.timeout_ms.map(Duration::from_millis),
                     binding.max_output_bytes,
                 );
+                let child_pid = std::cell::Cell::new(0);
+                // This dynamic session ends after capture/reap, before the
+                // enclosing workspace can retire its account-wide blocks.
+                let mut endpoint = None;
+                // Model egress stays open for the whole job, including startup.
+                let _model_egress = if ready_stdout_line {
+                    ingress.open_egress(receipt.program(), &logon, &model_endpoints)?
+                } else {
+                    None
+                };
                 reaped = false;
                 crate::legacy_run_guard::capture_job(
                     &job,
@@ -920,9 +974,18 @@ impl<'a> TrialCoordinator<'a> {
                         stderr: limits.output.min(STREAM),
                         combined: limits.output,
                     },
-                    |pid| connection.trial_started(pid),
+                    |pid| {
+                        child_pid.set(pid);
+                        connection.trial_started(pid)
+                    },
                     || stopped() || !connection.idle_client_alive(),
                     &mut reaped,
+                    ready_stdout_line,
+                    |line| {
+                        endpoint =
+                            Some(ingress.open(child_pid.get(), receipt.program(), &logon)?);
+                        connection.trial_ready(line)
+                    },
                 )
             })();
             if reaped {
@@ -939,6 +1002,16 @@ impl<'a> TrialCoordinator<'a> {
             queue_duration,
         ))
     }
+}
+
+fn validate_service_mode(hash: &str, ready: bool, stdin_length: u32) -> io::Result<()> {
+    let service = crate::legacy_registration::installation_service_profile()?;
+    if ready != (hash == service.document_hash()) || (ready && stdin_length != 0) {
+        return Err(refused(
+            "windows-legacy-core requires --ready-stdout-line and no stdin; ordinary Legacy jobs cannot request service mode",
+        ));
+    }
+    Ok(())
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -1092,11 +1165,28 @@ mod tests {
     }
 
     #[test]
+    fn broker_requires_the_exact_service_mode() {
+        let service = crate::legacy_registration::installation_service_profile().unwrap();
+        let batch = installation_profile(true).unwrap();
+        assert!(super::validate_service_mode(service.document_hash(), true, 0).is_ok());
+        assert!(super::validate_service_mode(service.document_hash(), true, 1).is_err());
+        assert!(super::validate_service_mode(service.document_hash(), false, 0).is_err());
+        assert!(super::validate_service_mode(batch.document_hash(), true, 0).is_err());
+        assert!(super::validate_service_mode(batch.document_hash(), false, 12).is_ok());
+    }
+
+    #[test]
     fn legacy_installer_pins_distinct_wall_time_variants() {
         let standard = installation_profile(false).unwrap();
         let unlimited = installation_profile(true).unwrap();
+        let service = crate::legacy_registration::installation_service_profile().unwrap();
         assert_ne!(standard.document_hash(), unlimited.document_hash());
-        for (profile, expected) in [(standard, Some(120_000)), (unlimited, None)] {
+        assert_ne!(standard.document_hash(), service.document_hash());
+        for (profile, expected) in [
+            (standard, Some(120_000)),
+            (unlimited, None),
+            (service, None),
+        ] {
             let resolved = profile_for_hash(profile.document_hash()).unwrap();
             assert_eq!(resolved.document().resources.wall_time_ms(), expected);
         }

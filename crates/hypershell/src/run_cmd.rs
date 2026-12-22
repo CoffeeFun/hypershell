@@ -381,10 +381,18 @@ pub fn run(
     options: &profile::Options,
     cwd: Option<&Path>,
     stdin: bool,
+    ready_stdout_line: bool,
     workspace_defaulted: bool,
     argv: Vec<OsString>,
     audit_log: Option<&Path>,
 ) -> io::Result<ExitCode> {
+    if ready_stdout_line {
+        let _ = writeln!(
+            io::stderr(),
+            "hypershell: --ready-stdout-line is only supported by Windows Legacy"
+        );
+        return Ok(ExitCode::from(2));
+    }
     // Install before probe/Runtime creates any worker threads. The handler
     // remains live until explicit Runtime shutdown has completed on all paths.
     let mut signals = SignalHandlers::install()?;

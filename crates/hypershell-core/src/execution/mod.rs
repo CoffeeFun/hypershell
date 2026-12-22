@@ -58,6 +58,8 @@ pub struct JobSpec {
     /// Only honored when no output limit is declared and stdio is not a
     /// socket capability (the backend keeps managed capture there).
     pub interactive_stdio: bool,
+    /// Ask the backend to publish the first stdout line before the payload exits.
+    pub ready_stdout_line: bool,
 }
 
 impl JobSpec {
@@ -78,6 +80,7 @@ impl JobSpec {
             pool: None,
             stdin: None,
             interactive_stdio: false,
+            ready_stdout_line: false,
         }
     }
 }
@@ -308,6 +311,7 @@ pub struct PreparedJob {
     max_output_bytes: u64,
     stream_output: bool,
     interactive_stdio: bool,
+    ready_stdout_line: bool,
 }
 
 impl PreparedJob {
@@ -390,6 +394,10 @@ impl JobHandle {
     }
     pub fn pid(&self) -> Option<u32> {
         self.shared.control.started_pid()
+    }
+    /// Take the one-shot ready line published while the job is still running.
+    pub fn take_ready_stdout_line(&self) -> Option<Vec<u8>> {
+        self.shared.control.take_ready_stdout_line()
     }
     /// The interactive terminal the backend attached, if the job is one.
     pub fn terminal(&self) -> Option<Arc<dyn super::backend::JobTerminal>> {
@@ -669,6 +677,17 @@ impl Runtime {
                 descriptor.id
             )));
         }
+        if job.ready_stdout_line
+            && (job.stream_output
+                || job.interactive_stdio
+                || job.stdin.is_some()
+                || !backend.supports_ready_stdout_line())
+        {
+            return Err(ExecutionError::Unsupported(format!(
+                "{} cannot publish a one-shot ready line for this job",
+                descriptor.id
+            )));
+        }
         if let Some(field) = declaration.unsupported_operation(descriptor.id) {
             return Err(ExecutionError::Unsupported(format!(
                 "{} cannot enforce {field}",
@@ -746,6 +765,7 @@ impl Runtime {
             max_output_bytes,
             stream_output: job.stream_output,
             interactive_stdio: job.interactive_stdio,
+            ready_stdout_line: job.ready_stdout_line,
         })
     }
 }
@@ -766,6 +786,9 @@ impl ExecutionBackend for Runtime {
         );
         if job.stream_output {
             control.output = Some(Box::default());
+        }
+        if job.ready_stdout_line {
+            control.request_ready_stdout_line();
         }
         let shared = Arc::new(JobShared {
             id: job.id,

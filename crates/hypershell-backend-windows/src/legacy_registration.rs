@@ -29,6 +29,7 @@ use hypershell_core::{
 use std::sync::Arc;
 
 const LEGACY_SOURCE: &str = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
+const SERVICE_SOURCE: &str = include_str!("../../../profiles/windows/legacy-agent-service.toml");
 
 pub(crate) fn legacy_profile() -> io::Result<PolicyDeclaration> {
     PolicyDeclaration::parse(LEGACY_SOURCE).map_err(io::Error::other)
@@ -45,6 +46,11 @@ pub(crate) fn installation_profile(unlimited: bool) -> io::Result<PolicyDeclarat
         .map_err(io::Error::other)
 }
 
+#[cfg(feature = "legacy-dev-trial")]
+pub(crate) fn installation_service_profile() -> io::Result<PolicyDeclaration> {
+    PolicyDeclaration::parse(SERVICE_SOURCE).map_err(io::Error::other)
+}
+
 // Only installer-selectable variants are recognized. RegisteredIntent separately
 // pins the exact digest from the protected registration before granting access.
 #[cfg(feature = "legacy-dev-trial")]
@@ -54,6 +60,10 @@ pub(crate) fn profile_for_hash(hash: &str) -> io::Result<PolicyDeclaration> {
         if profile.document_hash() == hash {
             return Ok(profile);
         }
+    }
+    let service = installation_service_profile()?;
+    if service.document_hash() == hash {
+        return Ok(service);
     }
     Err(deny("unrecognized Legacy profile"))
 }
@@ -76,6 +86,8 @@ pub(crate) struct Registration {
     python: Option<RegisteredProgram>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git: Option<RegisteredGit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codeagent: Option<RegisteredProgram>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -109,6 +121,16 @@ pub(crate) struct RegisteredIntent {
     git: Option<PinnedGit>,
     _workspace: PinnedRegistrationObject,
     args: Vec<OsString>,
+}
+
+fn validate_core_args(args: &[String]) -> io::Result<()> {
+    if args == ["serve", "--host", "127.0.0.1", "--port", "0"] {
+        Ok(())
+    } else {
+        Err(deny(
+            "Legacy Core launch accepts only: serve --host 127.0.0.1 --port 0",
+        ))
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -199,6 +221,7 @@ impl Registration {
             workspace_parent: true,
             python: None,
             git: None,
+            codeagent: None,
             program,
             workspace: approved_parent,
         };
@@ -218,6 +241,22 @@ impl Registration {
     #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn with_git(mut self) -> io::Result<Self> {
         self.git = Some(PinnedGit::open()?.identities());
+        self.encode()?;
+        Ok(self)
+    }
+
+    pub(crate) fn with_codeagent(mut self, path: PathBuf) -> io::Result<Self> {
+        if !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("codeagent.exe"))
+        {
+            return Err(deny("Legacy Core registration requires codeagent.exe"));
+        }
+        self.codeagent = Some(RegisteredProgram {
+            identity: pin_trusted_image(&path)?.object.identity,
+            path,
+        });
         self.encode()?;
         Ok(self)
     }
@@ -253,6 +292,22 @@ impl Registration {
             } else {
                 false
             }
+            || if let Some(core) = &self.codeagent {
+                !self.checked_executable(&core.path)?
+                    || core.identity.file_index == 0
+                    || core.identity == self.program_id
+                    || self
+                        .python
+                        .as_ref()
+                        .is_some_and(|python| python.identity == core.identity)
+                    || !core
+                        .path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.eq_ignore_ascii_case("codeagent.exe"))
+            } else {
+                false
+            }
         {
             return Err(invalid("invalid Legacy registration"));
         }
@@ -266,6 +321,10 @@ impl Registration {
                         .python
                         .as_ref()
                         .is_some_and(|python| &python.identity == identity)
+                    || self
+                        .codeagent
+                        .as_ref()
+                        .is_some_and(|core| &core.identity == identity)
                 {
                     return Err(invalid("invalid Legacy Git registration"));
                 }
@@ -300,6 +359,11 @@ impl Registration {
             return Err(deny("no compatible scoped Legacy registration"));
         }
         profile_for_hash(&record.policy_hash)?;
+        if record.codeagent.is_some()
+            != (record.policy_hash == installation_service_profile()?.document_hash())
+        {
+            return Err(deny("Legacy service registration and profile do not match"));
+        }
         let parent = record.workspace_id.pin(&record.workspace, true)?;
         let _shell = record.program_id.pin(&record.program, false)?;
         if parent.object.identity.volume_serial != root.volume_serial() {
@@ -308,6 +372,9 @@ impl Registration {
         let _git = record.git.as_ref().map(RegisteredGit::pin).transpose()?;
         if let Some(python) = record.python {
             python.identity.pin(&python.path, false)?;
+        }
+        if let Some(core) = record.codeagent {
+            core.pin_core(&core.path)?;
         }
         Ok(())
     }
@@ -335,6 +402,9 @@ impl Registration {
         claim: &Path,
         git: Option<&PinnedGit>,
     ) -> io::Result<(PathBuf, Option<PinnedRegistrationObject>)> {
+        if let Some(core) = &self.codeagent {
+            return Ok((core.path.clone(), Some(core.pin_core(claim)?)));
+        }
         let shell = (&self.program, &self.program_id);
         let python = self.python.as_ref().map(|p| (&p.path, &p.identity));
         for (path, identity) in std::iter::once(shell).chain(python) {
@@ -364,6 +434,21 @@ impl Registration {
     }
 }
 
+impl RegisteredProgram {
+    fn pin_core(&self, claim: &Path) -> io::Result<PinnedRegistrationObject> {
+        if !same_local_path(claim, &self.path)? {
+            return Err(deny(
+                "Legacy service jobs require the registered Core executable",
+            ));
+        }
+        let pinned = pin_trusted_image(&self.path)?;
+        if pinned.object.identity != self.identity {
+            return Err(deny("Legacy registered Core identity changed"));
+        }
+        Ok(pinned)
+    }
+}
+
 impl RegisteredIntent {
     pub(crate) fn open_for_caller(
         root: &TrustedJournalDir,
@@ -388,6 +473,9 @@ impl RegisteredIntent {
             .map(RegisteredGit::pin)
             .transpose()?;
         let (path, program) = registration.select_program(claim, git.as_ref())?;
+        if registration.codeagent.is_some() {
+            validate_core_args(&intent.args)?;
+        }
         let workspace = pin_caller_workspace(
             Path::new(&binding.workspace),
             &registration.workspace,
@@ -469,5 +557,41 @@ impl RegisteredIntent {
 
     pub(crate) fn workspace(&self) -> &Path {
         &self._workspace.object.path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_core_args;
+
+    #[test]
+    fn core_launch_accepts_only_loopback_serve_on_port_zero() {
+        assert!(validate_core_args(&[
+            "serve".into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            "0".into()
+        ])
+        .is_ok());
+        for args in [
+            vec!["serve"],
+            vec!["serve", "--host", "0.0.0.0", "--port", "0"],
+            vec![
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--token",
+                "secret",
+            ],
+            vec!["--standalone"],
+        ] {
+            assert!(
+                validate_core_args(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
     }
 }

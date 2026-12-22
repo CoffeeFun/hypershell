@@ -234,6 +234,14 @@ pub(crate) struct StartedProcess {
 }
 
 impl StartedProcess {
+    #[cfg(test)]
+    pub(crate) fn from_test_child(child: &std::process::Child) -> io::Result<Self> {
+        Ok(Self {
+            process: child.as_handle().try_clone_to_owned()?,
+            pid: child.id(),
+        })
+    }
+
     pub(crate) fn id(&self) -> u32 {
         self.pid
     }

@@ -11,6 +11,8 @@ param(
     [Parameter(ParameterSetName = 'Install')][string]$Python,
     [Parameter(ParameterSetName = 'Install')][switch]$Git,
     [Parameter(ParameterSetName = 'Install')][switch]$UnlimitedWallTime,
+    [Parameter(ParameterSetName = 'Install')][string]$CodeAgent,
+    [Parameter(ParameterSetName = 'Install')][switch]$AgentService,
     [Parameter(Mandatory, ParameterSetName = 'Remove')][switch]$Remove
 )
 Set-StrictMode -Version Latest
@@ -139,6 +141,21 @@ if (!$shell.Equals((Resolve-DirectPath $systemPowerShell $false), 'OrdinalIgnore
     }
 }
 $pythonImage = if ($Python) { Resolve-TrustedImage $Python 'python.exe' } else { $null }
+if ($AgentService -xor [bool]$CodeAgent) {
+    throw 'Registering a Legacy Core requires both -CodeAgent and -AgentService.'
+}
+$codeAgentImage = $null
+if ($CodeAgent) {
+    $codeAgentImage = Resolve-DirectPath $CodeAgent $false
+    if (![IO.Path]::GetFileName($codeAgentImage).Equals('codeagent.exe', 'OrdinalIgnoreCase')) {
+        throw 'Legacy Core registration requires an absolute codeagent.exe path.'
+    }
+    $workspacePrefix = $workspace.TrimEnd('\') + '\'
+    if ($codeAgentImage.StartsWith($workspacePrefix, 'OrdinalIgnoreCase') -or
+        $codeAgentImage.Equals($workspace, 'OrdinalIgnoreCase')) {
+        throw 'Do not register a Core image from the writable project tree.'
+    }
+}
 $image = [IO.File]::ReadAllBytes((Resolve-DirectPath $Runtime $false))
 $hasher = [Security.Cryptography.SHA256]::Create()
 try {
@@ -176,6 +193,8 @@ try {
              $approved.Value, $workspace.TrimEnd('\'), $shell)
     if ($pythonImage) { $arg += $pythonImage }
     if ($Git) { $arg += '--git' }
+    if ($codeAgentImage) { $arg += @('--codeagent', $codeAgentImage) }
+    if ($AgentService) { $arg += '--agent-service' }
     if ($UnlimitedWallTime) { $arg += '--unlimited-wall-time' }
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $exe
@@ -206,13 +225,18 @@ try {
         -DisplayName 'HyperShell Windows Legacy' -StartupType Manual)
     $serviceCreated = $true
     Start-Service -Name $name
-    if ($UnlimitedWallTime) {
+    if ($AgentService) {
+        Write-Output 'HyperShell Legacy installed. Use the windows-legacy-core profile as the approved caller.'
+    } elseif ($UnlimitedWallTime) {
         Write-Output 'HyperShell Legacy installed. Use a copy of windows-legacy with only wall_time changed to "unlimited".'
     } else {
         Write-Output 'HyperShell Legacy installed. Use the explicit windows-legacy profile as the approved caller.'
     }
     Write-Output ("Registered worker: {0} ({1})" -f $worker.Name, $worker.SID.Value)
     Write-Output ("Registered PowerShell: {0}" -f $shell)
+    if ($codeAgentImage) {
+        Write-Output ("Registered CodeAgent Core: {0}" -f $codeAgentImage)
+    }
     Write-Warning 'Before running Legacy workloads, have the policy administrator verify that this worker SID has SeInteractiveLogonRight and is not covered by SeDenyInteractiveLogonRight in effective policy.'
 
     Write-Warning 'Give the agent exclusive use of the workspace until its tasks and permission cleanup finish. Pause writes, moves, replacements, and permission changes from host editors, Git, and sync tools. Allowed deletions affect the host files.'

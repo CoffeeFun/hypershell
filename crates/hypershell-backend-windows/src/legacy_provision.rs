@@ -4,7 +4,7 @@ use crate::{
     legacy_account_secret::{persist_worker, require_system},
     legacy_installation::{program_data, InstallRecord, InstalledController},
     legacy_journal_dir::TrustedJournalDir,
-    legacy_registration::{installation_profile, Registration},
+    legacy_registration::{installation_profile, installation_service_profile, Registration},
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -62,7 +62,7 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
         println!("{}", serde_json::json!({ "account": account, "sid": sid }));
         return Ok(());
     }
-    if verb != "prepare" || !(5..=8).contains(&rest.len()) {
+    if verb != "prepare" || !(5..=12).contains(&rest.len()) {
         return Err(invalid("invalid Legacy provisioning arguments"));
     }
     let [worker, worker_sid, caller_sid, approved_parent, shell, optional @ ..] = rest else {
@@ -81,11 +81,36 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
         caller_sid: caller_sid.into(),
         runs: runs.identity(),
     };
-    let (optional, unlimited) = match optional {
-        [options @ .., flag] if flag == "--unlimited-wall-time" => (options, true),
-        _ => (optional, false),
+    let mut optional = optional.to_vec();
+    let unlimited = optional
+        .last()
+        .is_some_and(|flag| flag == "--unlimited-wall-time");
+    if unlimited {
+        optional.pop();
+    }
+    let agent_service = optional
+        .last()
+        .is_some_and(|flag| flag == "--agent-service");
+    if agent_service {
+        optional.pop();
+    }
+    let codeagent = if optional.len() >= 2 && optional[optional.len() - 2] == "--codeagent" {
+        let path = optional.pop().unwrap();
+        optional.pop();
+        Some(path)
+    } else {
+        None
     };
-    let policy = installation_profile(unlimited)?;
+    if agent_service != codeagent.is_some() {
+        return Err(invalid(
+            "Legacy Core registration requires both --codeagent and --agent-service",
+        ));
+    }
+    let policy = if agent_service {
+        installation_service_profile()?
+    } else {
+        installation_profile(unlimited)?
+    };
     let mut registration = Registration::scoped(
         crate::legacy_trial::ID.into(),
         crate::legacy_trial::GENERATION,
@@ -93,7 +118,7 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
         PathBuf::from(shell),
         PathBuf::from(approved_parent),
     )?;
-    let (python, git) = match optional {
+    let (python, git) = match optional.as_slice() {
         [] => (None, false),
         [flag] if flag == "--git" => (None, true),
         [python] => (Some(python), false),
@@ -105,6 +130,9 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
     }
     if git {
         registration = registration.with_git()?;
+    }
+    if let Some(codeagent) = codeagent {
+        registration = registration.with_codeagent(PathBuf::from(codeagent))?;
     }
 
     // The trusted caller closes stdin after this one fixed-size credential;

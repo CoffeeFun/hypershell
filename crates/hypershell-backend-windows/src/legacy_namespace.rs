@@ -54,6 +54,7 @@ pub(crate) struct Namespace {
 impl Namespace {
     pub(crate) fn begin(
         root: &TrustedJournalDir,
+        install_path: &Path,
         workspace: BorrowedHandle<'_>,
         workspace_path: &Path,
         workspace_id: FileIdentity,
@@ -62,6 +63,7 @@ impl Namespace {
         worker: &str,
     ) -> io::Result<Self> {
         crate::legacy_identity::pinned_sid(worker)?;
+        let (scratch_parent, scratch_name) = scratch_target(root, install_path, scratch)?;
         let header = RecoveryHeader {
             boot: crate::legacy_boot::current()?,
             stamp: crate::legacy_boot::random_marker()?,
@@ -116,18 +118,9 @@ impl Namespace {
                 record_created(&mut marker, &mut marker_text, name, &directory)?;
                 reservations.push(directory);
             }
-            let leaf = scratch
-                .file_name()
-                .and_then(OsStr::to_str)
-                .filter(|name| {
-                    name.starts_with("hypershell-")
-                        && name.len() < 64
-                        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                })
-                .ok_or_else(|| io::Error::other("unexpected Legacy scratch name"))?;
             let directory = create_protected(
-                root.as_handle(),
-                OsStr::new(leaf),
+                scratch_parent,
+                OsStr::new(scratch_name),
                 &header.directory_sddl(3, Some(worker)),
             )?;
             record_created(&mut marker, &mut marker_text, scratch, &directory)?;
@@ -360,15 +353,10 @@ pub(crate) fn recover(
         }
     }
     let scratch = Path::new(&header.scratch);
-    let leaf = scratch
-        .file_name()
-        .and_then(OsStr::to_str)
-        .filter(|name| scratch_leaf(name))
-        .ok_or_else(|| io::Error::other("invalid Legacy scratch recovery name"))?;
-    if !same_local_path(scratch.parent().unwrap_or(Path::new("")), install_path)?
-        || targets
-            .insert(leaf, (scratch, root.as_handle(), true, 3, None))
-            .is_some()
+    let (scratch_parent, leaf) = scratch_target(root, install_path, scratch)?;
+    if targets
+        .insert(leaf, (scratch, scratch_parent, true, 3, None))
+        .is_some()
     {
         return Err(io::Error::other("invalid Legacy scratch recovery path"));
     }
@@ -458,6 +446,28 @@ pub(crate) fn recover(
         retire_record(file)?;
     }
     retire_marker(root, marker, &bytes)
+}
+
+// Creation and crash recovery must resolve exactly the same anchored parent.
+// Never open a parent supplied by a recovery record. FILE_CREATE and the
+// protected creation DACL prevent use of any pre-existing ProgramData entry.
+fn scratch_target<'a, 'b>(
+    root: &'a TrustedJournalDir,
+    install: &Path,
+    scratch: &'b Path,
+) -> io::Result<(BorrowedHandle<'a>, &'b str)> {
+    let leaf = scratch.file_name().and_then(OsStr::to_str)
+        .filter(|name| scratch_leaf(name))
+        .ok_or_else(|| io::Error::other("invalid Legacy scratch name"))?;
+    let parent = scratch.parent().ok_or_else(|| io::Error::other("missing scratch parent"))?;
+    let handle = if crate::legacy_file_plan::same_local_path(parent, install)? {
+        root.as_handle()
+    } else if crate::legacy_file_plan::same_local_path(parent, &crate::legacy_installation::program_data()?)? {
+        root.program_data_anchor()?
+    } else {
+        return Err(io::Error::other("invalid Legacy scratch parent"));
+    };
+    Ok((handle, leaf))
 }
 
 fn scratch_leaf(name: &str) -> bool {

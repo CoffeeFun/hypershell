@@ -6,19 +6,19 @@ mod audit;
 mod check;
 mod profile;
 mod profile_cmd;
+#[cfg(target_os = "linux")]
+mod reexec;
 #[cfg_attr(windows, path = "windows/run_cmd.rs")]
 mod run_cmd;
 mod run_diagnostics;
 #[cfg_attr(windows, path = "windows/serve.rs")]
 mod serve;
-#[cfg(target_os = "linux")]
-mod reexec;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: hypershell run [--profile NAME_OR_PATH] [--stdin] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] [--] CMD...\n\
+const USAGE: &str = "usage: hypershell run [--profile NAME_OR_PATH] [--stdin] [--ready-stdout-line] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] [--] CMD...\n\
                     \x20      hypershell learn --output DRAFT.toml [--timeout SECONDS] [--] CMD...\n\
                     \x20      hypershell check [--profile NAME_OR_PATH] [--audit-log PATH] [--json]\n\
                     \x20      hypershell check --probe-only [--json] [--audit-log PATH]\n\
@@ -63,6 +63,7 @@ enum Command {
         options: profile::Options,
         cwd: Option<std::path::PathBuf>,
         stdin: bool,
+        ready_stdout_line: bool,
         argv: Vec<OsString>,
         audit_log: Option<std::path::PathBuf>,
     },
@@ -180,7 +181,10 @@ fn payload_boundary(
             continue;
         }
         if token.is_some_and(|token| token.starts_with('-')) {
-            return Err(format!("unknown argument {}", flags[index].to_string_lossy()));
+            return Err(format!(
+                "unknown argument {}",
+                flags[index].to_string_lossy()
+            ));
         }
         // A non-dash token (or non-UTF-8 argv) is the payload's program.
         return Ok((index, index));
@@ -298,7 +302,8 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                 "--deny-syscall",
                 "--workspace",
             ];
-            let (options_end, payload_start) = payload_boundary(flags, RUN_VALUED, &["--stdin"])?;
+            let (options_end, payload_start) =
+                payload_boundary(flags, RUN_VALUED, &["--stdin", "--ready-stdout-line"])?;
             let argv = flags[payload_start..].to_vec();
             if argv.first().is_none_or(|program| program.is_empty()) {
                 return Err("run requires a nonempty executable".into());
@@ -306,6 +311,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
             let mut profile = None;
             let mut options = profile::Options::default();
             let mut stdin = false;
+            let mut ready_stdout_line = false;
             let mut cwd = None;
             let mut audit_log = None;
             let mut restrictions = None;
@@ -315,6 +321,8 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                     profile = Some(value(&mut flags)?);
                 } else if flag == "--stdin" && !stdin {
                     stdin = true;
+                } else if flag == "--ready-stdout-line" && !ready_stdout_line {
+                    ready_stdout_line = true;
                 } else if flag == "--cwd" && cwd.is_none() {
                     cwd = Some(value(&mut flags)?.into());
                 } else if flag == "--audit-log" && audit_log.is_none() {
@@ -358,6 +366,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                 options,
                 cwd,
                 stdin,
+                ready_stdout_line,
                 argv,
                 audit_log,
             })
@@ -503,7 +512,9 @@ fn parse_policy_report(
             json = true;
         } else if flag == "--backend" && explain && !backend_auto {
             if value(&mut flags)? != "auto" {
-                return Err("--backend accepts auto; choose a concrete backend in the policy".into());
+                return Err(
+                    "--backend accepts auto; choose a concrete backend in the policy".into(),
+                );
             }
             backend_auto = true;
         } else {
@@ -521,7 +532,11 @@ fn parse_policy_report(
 fn run(command: Command, workspace_defaulted: bool) -> io::Result<ExitCode> {
     let mut output = io::stdout().lock();
     match command {
-        Command::Learn { output: draft, timeout, argv } => {
+        Command::Learn {
+            output: draft,
+            timeout,
+            argv,
+        } => {
             drop(output);
             return platform::learn(&draft, timeout, argv);
         }
@@ -532,13 +547,22 @@ fn run(command: Command, workspace_defaulted: bool) -> io::Result<ExitCode> {
             drop(output);
             return serve::run(&options, credential_endpoint.as_deref());
         }
-        Command::Run { profile, options, cwd, stdin, argv, audit_log } => {
+        Command::Run {
+            profile,
+            options,
+            cwd,
+            stdin,
+            ready_stdout_line,
+            argv,
+            audit_log,
+        } => {
             drop(output);
             return run_cmd::run(
                 profile.as_deref(),
                 &options,
                 cwd.as_deref(),
                 stdin,
+                ready_stdout_line,
                 workspace_defaulted,
                 argv,
                 audit_log.as_deref(),
@@ -547,9 +571,12 @@ fn run(command: Command, workspace_defaulted: bool) -> io::Result<ExitCode> {
         Command::Version => match option_env!("HYPERSHELL_GIT_REV") {
             // The build script only emits this when git metadata was available
             // (repository checkout); tarball builds keep the plain line.
-            Some(rev) => {
-                writeln!(output, "hypershell {} (git {})", env!("CARGO_PKG_VERSION"), rev)?
-            }
+            Some(rev) => writeln!(
+                output,
+                "hypershell {} (git {})",
+                env!("CARGO_PKG_VERSION"),
+                rev
+            )?,
             None => writeln!(output, "hypershell {}", env!("CARGO_PKG_VERSION"))?,
         },
         Command::Help => writeln!(output, "{GLOBAL_HELP}")?,
@@ -558,15 +585,37 @@ fn run(command: Command, workspace_defaulted: bool) -> io::Result<ExitCode> {
             drop(output);
             return check::probe_run(json, audit_log.as_deref());
         }
-        Command::Check { profile, json, options, audit_log } => {
+        Command::Check {
+            profile,
+            json,
+            options,
+            audit_log,
+        } => {
             drop(output);
             return check::run(profile.as_deref(), json, &options, audit_log.as_deref());
         }
         Command::ProfileList { json } => return profile_cmd::list(&mut output, json),
-        Command::ProfileShow { selector, json } => return profile_cmd::show(&mut output, &selector, json),
-        Command::ProfileValidate { selector, json, options } => return profile_cmd::validate(&mut output, &selector, json, &options),
-        Command::PolicyReport { selector, json, explain, options } => return profile_cmd::policy_report(&mut output, &selector, json, explain, &options),
-        Command::ProfileInit { name, from, workspace, agent_root, json } => {
+        Command::ProfileShow { selector, json } => {
+            return profile_cmd::show(&mut output, &selector, json)
+        }
+        Command::ProfileValidate {
+            selector,
+            json,
+            options,
+        } => return profile_cmd::validate(&mut output, &selector, json, &options),
+        Command::PolicyReport {
+            selector,
+            json,
+            explain,
+            options,
+        } => return profile_cmd::policy_report(&mut output, &selector, json, explain, &options),
+        Command::ProfileInit {
+            name,
+            from,
+            workspace,
+            agent_root,
+            json,
+        } => {
             return profile_cmd::init(
                 &mut output,
                 &name,
@@ -724,7 +773,10 @@ mod cli_tests {
         else {
             panic!("expected run");
         };
-        assert_eq!(profile.as_deref(), Some(std::ffi::OsStr::new("python-code")));
+        assert_eq!(
+            profile.as_deref(),
+            Some(std::ffi::OsStr::new("python-code"))
+        );
         assert_eq!(options.timeout_ms, Some(2000));
         assert_eq!(argv, tokens(&["/bin/sh", "-c", "true"]));
     }
@@ -758,6 +810,26 @@ mod cli_tests {
         // payload argv.
         assert!(stdin);
         assert_eq!(argv, tokens(&["/bin/echo", "--stdin"]));
+    }
+
+    #[test]
+    fn run_ready_stdout_line_is_a_boolean_flag() {
+        let Command::Run {
+            ready_stdout_line,
+            argv,
+            ..
+        } = parse(&tokens(&[
+            "run",
+            "--ready-stdout-line",
+            "/bin/echo",
+            "--ready-stdout-line",
+        ]))
+        .unwrap()
+        else {
+            panic!("expected run");
+        };
+        assert!(ready_stdout_line);
+        assert_eq!(argv, tokens(&["/bin/echo", "--ready-stdout-line"]));
     }
 
     #[test]
@@ -878,6 +950,10 @@ const RUN_HELP: &str = concat!(
     "                               (default: current directory)\n",
     "      --stdin                  Read the CLI's stdin to EOF (max 1 MiB) and\n",
     "                               deliver it as the payload's fd 0\n",
+    "      --ready-stdout-line      Write the first payload stdout line to a private\n",
+    "                               stdout pipe (windows-legacy-core). Reports the\n",
+    "                               broker PID of the payload on stderr. A piped\n",
+    "                               stdin must stay open and empty for the job.\n",
     "      --cwd PATH               Working directory inside the sandbox; absolute\n",
     "                               path or trusted variable expression\n",
     "      --timeout-ms N           Set a per-job deadline in milliseconds.\n",

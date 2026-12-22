@@ -77,6 +77,42 @@ py tests/windows/smoke.py --runtime $runtime --profile windows-tool-execution --
 py tests/windows/smoke.py --runtime $runtime --profile windows-legacy --powershell $pwsh --sdk
 ```
 
+After a CodeAgent service registration, the ready-line, job-reap and
+host-to-Core checks are:
+
+```powershell
+py tests/windows/legacy_service.py --require-service --runtime $runtime --workspace-parent C:\Projects --core 'C:\Program Files\CodeAgent\codeagent.exe'
+py tests/windows/legacy_service_network.py --require-service --runtime $runtime --workspace-parent C:\Projects --core 'C:\Program Files\CodeAgent\codeagent.exe'
+```
+
+With `--require-service`, a missing or stopped service fails qualification.
+Without it the scripts print SKIP. The network check also opens the SSE
+stream with the URL-encoded `workspace` query and checks that shutdown
+releases the endpoint.
+
+To test an installed service with the interactive release, use a small
+disposable workspace under the registered parent. Core may write `logs`
+there. Install these test-only packages in a Python virtual environment:
+
+```powershell
+python -m pip install pywinpty==3.1.2 pyte==0.8.2 psutil
+$installed = 'C:\Program Files\HyperShellCodeAgent'
+python tests/windows/legacy_service_tui.py --workspace C:\Projects\Demo `
+  --release-root D:\release\codeagent --runtime "$installed\hypershell.exe" `
+  --core "$installed\codeagent.exe"
+```
+
+This requires Windows ConPTY, the NetTCPIP module and the release TUI's
+English `Connected` and exit prompts. The test uses a temporary host home,
+checks that the TUI's connection terminates at a child of HyperShellLegacy,
+types and deletes text, confirms exit with Ctrl+D twice and checks process
+and listener cleanup. It does not submit a prompt or test product sign-in.
+
+For offline launcher tests, run `py tests/windows/test_codeagent_launcher.py`.
+The tests use a local fixture without an installed Legacy worker. Set
+`TEST_POWERSHELL` to the path to pwsh.exe to test PowerShell 7.
+
+
 ## Legacy qualification (not part of the runtime)
 
 Once a candidate runtime exists, prove the native guest does not offer PSEC
