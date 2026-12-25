@@ -73,7 +73,9 @@ else:
     assert_eq!(report.cgroup_limits.memory_max, 96 * 1024 * 1024);
     assert_eq!(report.cgroup_limits.swap_max, 8 * 1024 * 1024);
     assert_eq!(report.cgroup_limits.pids_max, 3);
-    let cpu = 100.min(50 * unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) } as u64);
+    // Exclude the first (aggregate) row from the online CPU count.
+    let stat = fs::read_to_string("/proc/stat").unwrap();
+    let cpu = 100.min(50 * stat.matches("\ncpu").count() as u64);
     assert_eq!(report.cgroup_limits.cpu_max, cpu);
     for (name, expected) in [
         ("memory.max", "100663296"),

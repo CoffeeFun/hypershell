@@ -804,6 +804,9 @@ printf '%s' "$TMPDIR" > scratch-record
     .unwrap();
     assert!(plan.enforcement_report().unwrap().resource_limits_enforced);
     let cgroup = plan.cgroup_path().unwrap().to_owned();
+    // The aggregate CPU row comes first, only per-CPU rows follow a newline.
+    let stat = fs::read_to_string("/proc/stat").unwrap();
+    let single_cpu = stat.matches("\ncpu").count() == 1;
     for (name, expected) in [
         ("memory.max", "536870912"),
         ("memory.swap.max", "0"),
@@ -811,7 +814,7 @@ printf '%s' "$TMPDIR" > scratch-record
         ("pids.max", "32"),
         (
             "cpu.max",
-            if unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) } == 1 {
+            if single_cpu {
                 "50000 100000"
             } else {
                 "100000 100000"
