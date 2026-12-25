@@ -191,20 +191,18 @@ pub(crate) fn logon_worker(
         )
     } == 0
     {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error()
-            == Some(windows_sys::Win32::Foundation::ERROR_LOGON_TYPE_NOT_GRANTED as i32)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Windows policy denied the Legacy worker logon (error 1385); command was not executed",
-            ));
-        }
-        return Err(error);
+        return Err(io::Error::last_os_error());
     }
     if raw.is_null() {
         return Err(invalid());
     }
-    // Independent SID/type/integrity/non-admin check still required in guard.
-    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    // SAFETY: LogonUserW returned a new primary token owned by this caller.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    legacy_token::verify_user_sid(token.as_handle(), &sid)?;
+    Ok(token)
+}
+
+#[cfg(feature = "legacy-dev-trial")]
+pub(crate) fn logon_denied(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_LOGON_TYPE_NOT_GRANTED as i32)
 }

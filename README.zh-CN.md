@@ -50,7 +50,12 @@ hypershell run /bin/sh -c 'echo hello'
 macOS——SDK wheel 内嵌 runtime；第一条命令即 [Python SDK](#python-sdk)
 的示例（macOS 需派生 no-fork 模板副本，示例中给出）。
 
-Windows——与 Linux 同形态的一行命令（新终端、可写目录内运行）；CLI 默认
+Windows 安装器优先验证 MXC。确认缺少 PSEC 后，会请求管理员批准安装
+[Legacy](docs/windows-legacy.md)，必要时仅向专用 worker 授予本地登录权限。
+Legacy 沿用系统 DNS。在 `C:\HSADWork` 下新建项目目录，进入后执行
+`hypershell run --profile windows-legacy -- powershell -NoProfile -Command "Write-Output hello"`。
+
+Windows 使用 MXC 时，运行与 Linux 同形态的一行命令（新终端、可写目录内运行）；CLI 默认
 profile 即 Windows tool-execution 模板：
 
 ```powershell

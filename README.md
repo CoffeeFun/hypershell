@@ -50,8 +50,13 @@ hypershell run /bin/sh -c 'echo hello'
 macOS — the SDK wheel bundles the runtime; run the SDK example in
 [Python SDK](#python-sdk) (macOS needs a no-fork profile copy, shown there).
 
-Windows — same one-liner shape as Linux (new terminal, from a writable
-directory); the CLI's default profile is the Windows tool-execution template:
+Windows setup verifies MXC first. If PSEC is absent, administrator approval
+allows [Legacy setup](docs/windows-legacy.md) and a local logon grant for the
+dedicated worker when required. Legacy inherits system DNS. In a new project
+under `C:\HSADWork`, use `hypershell run --profile windows-legacy -- powershell -NoProfile -Command "Write-Output hello"`.
+
+For MXC, open a new terminal in a writable directory and run the command
+with the default Windows tool-execution profile.
 
 ```powershell
 hypershell run -- powershell -NoProfile -NonInteractive -Command "Write-Output hello"

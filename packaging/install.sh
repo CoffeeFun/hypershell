@@ -243,12 +243,33 @@ fi
 # --- final verification and next steps ----------------------------------------
 
 echo
-if command -v hypershell >/dev/null 2>&1; then
-    hypershell --version
+cli=
+if [ -n "${PKG:-}" ]; then
+    cli=/usr/bin/hypershell
+elif [ "$OS" = macos ] && [ "$MAC_CLI" -eq 1 ]; then
+    cli=/usr/local/bin/hypershell
+fi
+if [ -n "$cli" ]; then
+    "$cli" --version
+    mkdir "$WORK/verify"
+    profile=python-code
+    if [ "$OS" = macos ]; then
+        # Match the documented one-shot example without changing user profiles.
+        profile="$WORK/verify.toml"
+        "$cli" profile show macos-tool-execution > "$WORK/template.toml"
+        awk '{print} /^\[execution\]$/ {print "allow_child_processes = false"}' "$WORK/template.toml" > "$profile"
+    fi
+    if result=$("$cli" run --profile "$profile" --workspace "$WORK/verify" -- /bin/sh -c 'echo hypershell-ok') && [ "$result" = hypershell-ok ]; then
+        note "sandbox execution verified"
+    else
+        echo "install.sh: warning: CLI installed but sandbox execution failed. Run hypershell check --probe-only for host diagnostics." >&2
+    fi
 fi
 echo "install.sh: done."
 if [ "$SKIP_SDK" -eq 0 ]; then
     echo "  Python SDK:      source $VENV/bin/activate"
 fi
-echo "  CLI quick start: hypershell run --profile python-code -- /bin/sh -c 'echo ok'"
+if [ -n "$cli" ] && [ "$OS" = linux ]; then
+    echo "  CLI quick start: hypershell run --profile python-code -- /bin/sh -c 'echo ok'"
+fi
 echo "  Documentation:   https://gitcode.com/openeuler/hypershell (docs/)"

@@ -26,7 +26,7 @@ function Invoke-WebRequest($Uri, $OutFile) {
 
 function Test-Install($Scenario, $ExpectedError) {
     try {
-        & $installer -Version $release -SkipSdk -InstallDir $installDir
+        & $installer -Version $release -SkipSdk -SkipSandbox -InstallDir $installDir
     } catch {
         if (-not $ExpectedError -or $_.Exception.Message -notlike $ExpectedError) { throw }
         return

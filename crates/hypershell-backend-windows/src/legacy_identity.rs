@@ -1,4 +1,4 @@
-//! Validate a provisioned Windows Legacy account against its pinned local identity.
+//! Validate Windows Legacy accounts against their pinned identities.
 //! The SID and account name must come from the trusted installer/controller,
 //! never from task input, environment variables, or the account being queried.
 use std::{
@@ -7,14 +7,19 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
+    Foundation::{
+        ERROR_DOMAIN_CONTROLLER_NOT_FOUND, ERROR_NO_LOGON_SERVERS, ERROR_NO_SUCH_DOMAIN,
+        ERROR_TIMEOUT,
+    },
     NetworkManagement::NetManagement::{
         NetApiBufferFree, NetUserGetInfo, UF_ACCOUNTDISABLE, UF_NORMAL_ACCOUNT, USER_INFO_4,
         USER_PRIV_USER,
     },
     Security::{
         Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
-        GetLengthSid, IsValidSid,
+        GetLengthSid, IsValidSid, LookupAccountNameW, LookupAccountSidW, SidTypeUser, SID_NAME_USE,
     },
+    System::Rpc::RPC_S_SERVER_UNAVAILABLE,
 };
 
 pub(crate) fn random_marker() -> io::Result<[u8; 16]> {
@@ -97,6 +102,110 @@ pub(crate) fn validate_binding(name: &str, expected_sid: &str) -> io::Result<()>
     Ok(())
 }
 
+fn check_caller_user(kind: SID_NAME_USE, name: &[u16]) -> io::Result<()> {
+    if kind != SidTypeUser || name.is_empty() || name.ends_with(&[b'$' as u16]) {
+        return Err(invalid(
+            "expected a user, excluding groups, computers and managed service accounts",
+        ));
+    }
+    Ok(())
+}
+
+/// Setup only. Runtime authorization compares the pinned SID without name resolution.
+#[allow(
+    dead_code,
+    reason = "only the Legacy installer and tests resolve caller identities"
+)]
+pub(crate) fn verify_caller(text: &str) -> io::Result<()> {
+    let sid = pinned_sid(text)?;
+    retry_caller_lookup(|| lookup_caller(sid)).map_err(|error| {
+        if error.raw_os_error().is_some() {
+            io::Error::other(format!(
+                "cannot resolve the caller; check the SID and domain controller connectivity ({error})"
+            ))
+        } else {
+            error
+        }
+    })
+}
+
+fn retry_caller_lookup(mut lookup: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 0..2 {
+        match lookup() {
+            Err(error) if matches!(
+                error.raw_os_error().map(|code| code as u32),
+                Some(ERROR_NO_LOGON_SERVERS | ERROR_NO_SUCH_DOMAIN
+                    | ERROR_DOMAIN_CONTROLLER_NOT_FOUND | ERROR_TIMEOUT)
+            ) || error.raw_os_error() == Some(RPC_S_SERVER_UNAVAILABLE) => {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            result => return result,
+        }
+    }
+    lookup()
+}
+
+fn lookup_caller(sid: [u8; 28]) -> io::Result<()> {
+    #[repr(align(4))]
+    struct AccountSid([u8; 28]);
+    let mut expected = AccountSid(sid);
+    let mut name = [0u16; 512];
+    let mut domain = [0u16; 512];
+    let mut name_len = name.len() as u32;
+    let mut domain_len = domain.len() as u32;
+    let mut kind = 0;
+    // SAFETY: canonical SID and writable UTF-16 buffers with capacities in code units.
+    if unsafe {
+        LookupAccountSidW(
+            null(),
+            expected.0.as_mut_ptr().cast(),
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let name = &name[..name_len as usize];
+    check_caller_user(kind, name)?;
+    if domain_len == 0 {
+        return Err(invalid("caller has no resolved domain"));
+    }
+    // A historical SID may resolve to the new name after a domain migration.
+    let mut qualified = domain[..domain_len as usize].to_vec();
+    qualified.push(b'\\' as u16);
+    qualified.extend_from_slice(name);
+    qualified.push(0);
+    let mut actual = AccountSid([0; 28]);
+    let mut size = actual.0.len() as u32;
+    domain_len = domain.len() as u32;
+    // SAFETY: NUL-terminated qualified name, aligned SID buffer sized in bytes,
+    // and a separate domain buffer sized in UTF-16 code units.
+    if unsafe {
+        LookupAccountNameW(
+            null(),
+            qualified.as_ptr(),
+            actual.0.as_mut_ptr().cast(),
+            &mut size,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if kind != SidTypeUser || size as usize != expected.0.len() || actual.0 != expected.0 {
+        return Err(invalid(
+            "caller SID does not match the account's current SID",
+        ));
+    }
+    Ok(())
+}
+
 /// Read the local SAM only; verify the exact installation-pinned identity.
 /// This does not authenticate, load a profile, or substitute for validating
 /// the primary token's user, group membership and integrity before launch.
@@ -143,6 +252,50 @@ pub(crate) fn verify_local_account(name: &str, expected_sid: &str) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requires_caller_user_name_and_type() {
+        use windows_sys::Win32::Security::{SidTypeComputer, SidTypeGroup};
+        let user: Vec<_> = "alice".encode_utf16().collect();
+        assert!(check_caller_user(SidTypeUser, &user).is_ok());
+        assert!(check_caller_user(SidTypeGroup, &user).is_err());
+        assert!(check_caller_user(SidTypeComputer, &user).is_err());
+        assert!(check_caller_user(SidTypeUser, &[]).is_err());
+        assert!(
+            check_caller_user(SidTypeUser, &"svc$".encode_utf16().collect::<Vec<_>>()).is_err()
+        );
+    }
+
+    #[test]
+    fn domain_lookup_retries_only_temporary_errors() {
+        for (code, expected_attempts) in [
+            (ERROR_NO_LOGON_SERVERS, 3),
+            (windows_sys::Win32::Foundation::ERROR_NONE_MAPPED, 1),
+        ] {
+            let mut attempts = 0;
+            let error = retry_caller_lookup(|| {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(code as i32))
+            }).unwrap_err();
+            assert_eq!(attempts, expected_attempts);
+            assert_eq!(error.raw_os_error(), Some(code as i32));
+        }
+
+        let mut attempts = 0;
+        retry_caller_lookup(|| {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(io::Error::from_raw_os_error(RPC_S_SERVER_UNAVAILABLE));
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn rejects_unresolvable_domain_sid() {
+        assert!(verify_caller("S-1-5-21-0-0-0-1001").is_err());
+    }
 
     #[test]
     fn accepts_only_canonical_local_accounts() {

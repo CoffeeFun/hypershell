@@ -1,9 +1,9 @@
 # Windows Legacy compatibility
 
 `windows-legacy` is an explicit compatibility profile, not the MXC offline
-profile. It requires a dedicated standard account, scoped file permissions,
-and a Windows Filtering Platform (WFP) fence for that account's direct
-network traffic. Windows system DNS is inherited. Existing World-writable
+profile. Legacy uses a dedicated standard account and scoped file permissions.
+The built-in profile uses a Windows Filtering Platform (WFP) fence for that
+account's direct network traffic. Windows system DNS is inherited. Existing World-writable
 objects can still be writable under the Codex-compatible token unless an
 explicit filesystem rule denies or protects an object. Legacy must not be
 advertised as the native MXC offline boundary. Its required controls describe
@@ -40,15 +40,20 @@ deployment session on a 64-bit Windows host. The preview has been exercised
 on Windows 11 and Windows 10 Enterprise LTSC 2021 (build 19044).
 The script does not self-elevate.
 
-The dedicated worker must have the effective **Allow log on locally**
-(`SeInteractiveLogonRight`) user right before accepting Legacy workloads.
-Deployment creates the worker and reports its account name and SID. Have the authorized Windows policy administrator grant the
-right to that exact worker SID while preserving the existing entries. Verify
-that the worker and its groups do not have **Deny log on locally**
-(`SeDenyInteractiveLogonRight`), which takes precedence. On domain-managed
-devices, verify the effective policy. The next logon uses the new right
-without a Windows restart. Repeat this step if provisioning creates a worker
-with a new SID.
+Setup tests the new worker with the same interactive logon type used for
+jobs. By default, error 1385 stops installation without changing local
+policy. If the policy administrator authorizes **Allow log on locally**
+(`SeInteractiveLogonRight`) for the new worker, append
+`-GrantWorkerInteractiveLogon` to the setup command below. Setup adds this
+right only to that worker SID and only after error 1385, then retries once.
+It leaves all other accounts and **Deny log on locally**
+(`SeDenyInteractiveLogonRight`) unchanged. Deny takes precedence, including
+through group membership. A failed retry rolls back the installation.
+No restart is required.
+
+Setup records a grant in the protected installation directory. Rollback
+and removal revoke the grant made by setup. Keep the matching setup script
+for removal. A policy refresh can still change the effective rights later.
 
 Prepare the release executable and its SHA-256 from an independently trusted
 source. On a clean machine, install the Microsoft Visual C++ x64
@@ -62,11 +67,11 @@ paths. The caller selects the executable and profile on each job.
 ```
 
 The approved user owns each work directory; use normal directory traversal
-permissions for standard accounts. The installer records an approved local
-caller SID and creates a separate standard local worker. Both SIDs must
-belong to the same machine's local account namespace; domain caller SIDs
-are not accepted by this preview. Obtain the caller SID from `whoami /user`
-in the ordinary user's session, not from the LocalSystem deployment session.
+permissions for standard accounts. The installer binds an approved local or
+domain user SID to a separate standard local worker. For a domain account,
+append `-AllowDomainCaller`. Setup checks that the name and SID resolve to
+the same user, which requires access to the domain when provisioning. Obtain
+the caller SID from `whoami /user` in the ordinary user's session.
 It does not add the caller or worker to administrators. Nothing is downloaded;
 the worker credential is provisioned locally and never written in plaintext
 to a file. Only one installation is supported. The service startup is manual;
@@ -81,8 +86,24 @@ is correct. Legacy does not grant access to private ancestor directories.
 
 The installation records only the worker, caller and journal identity.
 A later job may use a different executable or a caller-supplied profile
-without changing the installation. Use the matching CLI and Broker release
-together.
+without changing the installation. Approve installation only for a caller
+trusted to select host networking and an unlimited wall time. Use the
+matching CLI and broker release together. To migrate an older preview, remove it with the matching installer
+before installing this release. Its protected installation records use an older
+format.
+
+### Host networking and workspace state
+
+Omitting the entire `[network]` table and its subtables opts a Legacy profile
+into host networking. Also remove `windows.legacy.direct_network` and `network`
+from `runtime.required_controls` if present. This lets the worker reach services
+accessible from the host. The built-in profile retains its WFP restrictions.
+
+Use `[identity.environment]` to point `HOME`, `USERPROFILE`, `APPDATA`,
+`LOCALAPPDATA`, `TEMP`, or `TMP` at directories within the workspace and
+create those directories as the caller before launching. Other jobs retain
+the private scratch defaults. These settings do not grant additional file
+access or bypass the broker's workspace and ACL checks.
 
 ### Wall time
 
@@ -141,8 +162,8 @@ volume. Normal install and uninstall do not change the MXC profile.
 
 ### Worker logon denied (Windows error 1385)
 
-Installation and `hypershell check` can succeed even when Windows policy
-does not grant the dedicated worker `SeInteractiveLogonRight`. On error 1385,
+After installation, a Group Policy refresh can revoke the worker's logon
+right or add a deny rule. On error 1385,
 `run` reports that the worker logon was denied and the command was not
 executed. Verify the installed worker's current SID, effective allow and
 deny rights, and group membership. The policy administrator must grant the

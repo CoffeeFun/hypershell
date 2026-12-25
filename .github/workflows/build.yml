@@ -203,9 +203,10 @@ jobs:
           $env:TEMP = $temp
           $env:TMP = $temp
           cargo test --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --locked --lib
+          cargo test --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --features legacy-dev-trial --locked --lib
 
       - name: Build Windows CLI release
-        run: cargo build --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --features cli --locked --release
+        run: cargo build --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --features legacy-dev-trial --locked --release
 
       - name: Probe the built runtime
         # Informational on the runner image: the authoritative gate is the
@@ -244,7 +245,7 @@ jobs:
         run: |
           $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])"
           $runtime = "crates/hypershell-backend-windows/target/x86_64-pc-windows-msvc/release/hypershell.exe"
-          Compress-Archive -Path $runtime, LICENSE, python\THIRD_PARTY_NOTICES.txt, python\RUST_LIBRARY_COPYRIGHT.html -DestinationPath "dist\hypershell-$version-windows-x86_64.zip"
+          Compress-Archive -Path $runtime, tools\windows\legacy-setup.ps1, LICENSE, python\THIRD_PARTY_NOTICES.txt, python\RUST_LIBRARY_COPYRIGHT.html -DestinationPath "dist\hypershell-$version-windows-x86_64.zip"
 
       - name: Checksums
         shell: pwsh
@@ -253,6 +254,10 @@ jobs:
             $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
             "$hash  $($_.Name)"
           } | Set-Content dist\SHA256SUMS.windows
+
+      - name: Test Windows backend selection
+        shell: powershell
+        run: ./tests/windows/install_backend.ps1
 
       - name: Test Windows installer checksums
         shell: pwsh
@@ -280,7 +285,7 @@ jobs:
             if (-not $ready) { throw "local release server not ready" }
             $env:HYPERSHELL_DOWNLOAD_BASE = "http://127.0.0.1:8099"
             $ps32 = "$env:windir\SysWOW64\WindowsPowerShell\v1.0\powershell.exe"
-            & $ps32 -ExecutionPolicy Bypass -File packaging/install.ps1 -Version $version -VenvDir "$env:RUNNER_TEMP\hs32-venv"
+            & $ps32 -ExecutionPolicy Bypass -File packaging/install.ps1 -SkipSandbox -Version $version -VenvDir "$env:RUNNER_TEMP\hs32-venv"
             if ($LASTEXITCODE -ne 0) { throw "install through 32-bit PowerShell failed" }
           } finally {
             Remove-Job $server -Force -ErrorAction SilentlyContinue

@@ -898,6 +898,15 @@ impl PolicyDocumentV1 {
         })
     }
 
+    /// An omitted network table opts Legacy into host networking without a fence.
+    pub fn legacy_host_network(&self) -> bool {
+        self.runtime.backend == WINDOWS_LEGACY_BACKEND
+            && self.network.is_none()
+            && !self.runtime.required_controls.iter().any(|control| {
+                matches!(control.as_str(), "network" | WINDOWS_LEGACY_DIRECT_NETWORK_CONTROL)
+            })
+    }
+
     /// Use an allowed entry when preparing a Seatbelt profile without a job command.
     pub fn preparation_entry(&self) -> &str {
         self.execution
@@ -970,10 +979,13 @@ impl PolicyDocumentV1 {
                     &format!("cannot be enforced by {}", runtime.backend),
                 );
             }
-            if legacy && !network.as_ref().is_some_and(Network::is_legacy_enforceable) {
+            let requires_network = runtime.required_controls.iter().any(|control| {
+                matches!(control.as_str(), "network" | WINDOWS_LEGACY_DIRECT_NETWORK_CONTROL)
+            });
+            if legacy && network.as_ref().map_or(requires_network, |n| !n.is_legacy_enforceable()) {
                 v.error(
                     "network".into(),
-                    "windows.legacy requires inherited DNS and either denied or L4 TCP allowlisted egress",
+                    "windows.legacy requires a supported network policy when a network table or control is declared",
                 );
             } else if !legacy
                 && network
@@ -2549,6 +2561,19 @@ enforcement = "host"
         assert!(issue_paths(&invalid).contains(&"network.ingress_default".into()));
 
         parsed.network.as_mut().unwrap().dns = "deny".into();
+        assert!(parsed.legacy_network().is_none());
+    }
+
+    #[test]
+    fn legacy_host_network_requires_an_explicitly_unfenced_profile() {
+        let profile = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
+        let (before, after) = profile.split_once("[network]").unwrap();
+        let after = after.split_once("[resources]").unwrap().1;
+        let omitted = format!("{before}[resources]{after}");
+        assert!(issue_paths(&omitted).contains(&"network".into()));
+        let host = omitted.replace(", \"windows.legacy.direct_network\"", "");
+        let parsed = PolicyDocumentV1::parse(&host).unwrap();
+        assert!(parsed.legacy_host_network());
         assert!(parsed.legacy_network().is_none());
     }
 

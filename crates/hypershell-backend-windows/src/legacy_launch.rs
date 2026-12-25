@@ -129,7 +129,7 @@ fn git_path(path: &Path) -> io::Result<OsString> {
     Ok(OsString::from_wide(&units))
 }
 
-fn environment_path(path: &Path) -> io::Result<OsString> {
+pub(crate) fn environment_path(path: &Path) -> io::Result<OsString> {
     let validated = local_path(path)?;
     // Environment consumers such as the Windows PowerShell 5.1 filesystem
     // provider require an ordinary drive path. These are trusted provisioned

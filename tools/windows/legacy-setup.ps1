@@ -5,7 +5,12 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Install')][string]$Runtime,
     [Parameter(Mandatory, ParameterSetName = 'Install')]
     [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$Sha256,
+    [Parameter(Mandatory, ParameterSetName = 'Deploy')][ValidateSet('Install','Reinstall')][string]$Deploy,
+    [Parameter(Mandatory, ParameterSetName = 'Deploy')]
     [Parameter(Mandatory, ParameterSetName = 'Install')][ValidatePattern('^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$')][string]$CallerSid,
+    [Parameter(ParameterSetName = 'Install')][switch]$GrantWorkerInteractiveLogon,
+    [Parameter(ParameterSetName = 'Install')][switch]$AllowDomainCaller,
+    [Parameter(ParameterSetName = 'Remove')][string]$ExpectedCallerSid,
     [Parameter(Mandatory, ParameterSetName = 'Remove')][switch]$Remove
 )
 Set-StrictMode -Version Latest
@@ -66,6 +71,15 @@ function Remove-ExactDirectories([string[]]$Directories) {
     foreach ($dir in $Directories) { [IO.Directory]::Delete($dir, $false) }
 }
 
+function Revoke-WorkerLogon {
+    $receipt = Join-Path $root 'worker-logon-grant'
+    if (Test-Path -LiteralPath $receipt) {
+        & $exe '__legacy-provision' 'revoke-logon' $worker.Name $worker.SID.Value
+        if ($LASTEXITCODE) { throw 'Failed to revoke worker logon. Keep the grant receipt for review.' }
+        Remove-Item -LiteralPath $receipt -Force
+    }
+}
+
 if ($Remove) {
     $service = Get-CimInstance Win32_Service -Filter "Name='$name'"
     $expected = '"' + $exe + '" __legacy-service'
@@ -76,37 +90,89 @@ if ($Remove) {
     if ((Get-Acl -LiteralPath $root).Sddl -ne $protected) {
         throw 'Unexpected Legacy installation directory security.'
     }
-    $allowed = @('hypershell.exe', 'installation-v2', 'worker-dpapi-v1', 'runs')
+    $allowed = @('hypershell.exe', 'installation-v2', 'worker-dpapi-v1', 'worker-logon-grant', 'runs')
     foreach ($entry in Get-ChildItem -LiteralPath $root -Force) {
         if ($entry.Name -notin $allowed -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'Unexpected Legacy installation entry; refusing destructive cleanup.'
         }
     }
-    Stop-Service -Name $name
-    $report = & $exe '__legacy-provision' 'uninstall-check'
-    if ($LASTEXITCODE -ne 0) { throw 'Legacy recovery or service shutdown is incomplete.' }
-    $bound = $report | ConvertFrom-Json
-    $worker = Get-LocalUser -Name $bound.account
-    if ($worker.SID.Value -ne $bound.sid -or
-        $worker.Description -ne 'HyperShell dedicated Legacy worker') {
-        throw 'Refusing to remove an unrecognized worker account.'
+    try {
+        Stop-Service -Name $name
+        $report = & $exe '__legacy-provision' 'uninstall-check'
+        if ($LASTEXITCODE -ne 0) { throw 'Legacy recovery or service shutdown is incomplete.' }
+        $bound = $report | ConvertFrom-Json
+        $worker = Get-LocalUser -Name $bound.account
+        if ($worker.SID.Value -ne $bound.sid -or
+            $worker.Description -ne 'HyperShell dedicated Legacy worker') {
+            throw 'Refusing to remove an unrecognized worker account.'
+        }
+        if ($ExpectedCallerSid -and $bound.caller -cne $ExpectedCallerSid) {
+            throw 'Refusing to replace another caller installation.'
+        }
+        Revoke-WorkerLogon
+    } catch {
+        if ($service.State -eq 'Running') {
+            try { Start-Service -Name $name }
+            catch { Write-Warning "Could not restart the previous service. $_" }
+        }
+        throw
     }
     Invoke-Sc @('delete', $name)
     Wait-ServiceRemoved
     Remove-LocalUser -SID $worker.SID
     Remove-ExactDirectories @((Join-Path $root 'runs'))
-    foreach ($leaf in $allowed | Where-Object { $_ -ne 'runs' }) {
+    foreach ($leaf in $allowed | Where-Object { $_ -notin 'runs','worker-logon-grant' }) {
         Remove-Item -LiteralPath (Join-Path $root $leaf) -Force
     }
     Remove-ExactDirectories @($root, $parent)
     return
 }
 
+$role = (Get-CimInstance -ClassName Win32_ComputerSystem -Property DomainRole).DomainRole
+if ($null -eq $role) { throw 'Cannot determine the machine domain role.' }
+if ($role -ge 4) { throw 'Legacy requires a local worker and cannot be installed on a domain controller.' }
+# Automatic setup runs from the administrator-only verified release stage.
+if ($Deploy) {
+    $image = Join-Path $PSScriptRoot 'hypershell.exe'
+    $workspace = Join-Path $env:SystemDrive 'HSADWork'
+    $created = $false
+    try {
+        $hash = (Get-FileHash -LiteralPath $image).Hash
+        if ($Deploy -eq 'Reinstall') {
+            & $image '__legacy-provision' 'check-caller' $CallerSid
+            if ($LASTEXITCODE) { throw 'Caller preflight failed. Existing installation retained.' }
+        }
+        if (Test-Path -LiteralPath $workspace) {
+            $item = Get-Item -Force -LiteralPath $workspace
+            if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Unsafe Legacy project parent.'
+            }
+        } else {
+            $acl = New-Object Security.AccessControl.DirectorySecurity
+            $acl.SetSecurityDescriptorSddlForm("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;$CallerSid)")
+            [void][IO.Directory]::CreateDirectory($workspace, $acl)
+            $created = $true
+        }
+        if ($Deploy -eq 'Reinstall') { & $PSCommandPath -Remove -ExpectedCallerSid $CallerSid }
+        & $PSCommandPath -Runtime $image -Sha256 $hash -CallerSid $CallerSid `
+            -AllowDomainCaller -GrantWorkerInteractiveLogon
+        'OK' | Set-Content -LiteralPath "$PSScriptRoot\done"
+    } catch {
+        $failure = $_
+        if ($created) {
+            try { [IO.Directory]::Delete($workspace, $false) }
+            catch { Write-Warning 'Inspect the new HSADWork directory.' }
+        }
+        $failure.Exception.Message | Set-Content -LiteralPath "$PSScriptRoot\failure.txt" -Encoding UTF8
+        if ($failure.Exception.Data['WorkerLogonDenied']) { exit 85 }
+        exit 1
+    }
+    return
+}
+
 if ((Get-Service -Name $name -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $parent)) {
     throw 'A Legacy service or installation path already exists; nothing changed.'
 }
-$approved = [Security.Principal.SecurityIdentifier]::new($CallerSid)
-if (!$approved.IsAccountSid() -or $approved.Value -cne $CallerSid) { throw 'Expected the approved account SID.' }
 $image = [IO.File]::ReadAllBytes((Resolve-DirectPath $Runtime $false))
 $hasher = [Security.Cryptography.SHA256]::Create()
 try {
@@ -138,8 +204,10 @@ try {
         -UserMayNotChangePassword -Description 'HyperShell dedicated Legacy worker'
     Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $worker
 
-    # Quote a short, fixed argument vector. Resolved SIDs reject quotes.
-    $arg = @('__legacy-provision', 'prepare', $worker.Name, $worker.SID.Value, $approved.Value)
+    # Fixed literals and validated SID operands.
+    $arg = @('__legacy-provision', 'prepare', $worker.Name, $worker.SID.Value, $CallerSid)
+    if ($GrantWorkerInteractiveLogon) { $arg += '--grant-logon' }
+    if ($AllowDomainCaller) { $arg += '--domain-caller' }
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $exe
     $start.Arguments = ($arg | ForEach-Object { '"' + $_ + '"' }) -join ' '
@@ -151,17 +219,20 @@ try {
         $nativeError = $process.StandardError.ReadToEndAsync()
         $stream = $process.StandardInput.BaseStream
         try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Close() }
-        if (!$process.WaitForExit(15000)) {
+        # Allow time for bounded domain lookup retries and the local worker login.
+        if (!$process.WaitForExit(60000)) {
             $process.Kill()
             $process.WaitForExit()
-            throw 'Legacy installation timed out.'
+            throw 'Legacy provisioning timed out.'
         }
         if ($process.ExitCode -ne 0) {
             $detail = $nativeError.GetAwaiter().GetResult().Trim()
-            if (!$detail) { $detail = '(no stderr from the installation process)' }
+            if (!$detail) { $detail = '(no stderr from the registration process)' }
             if ($detail.Length -gt 4096) { $detail = $detail.Substring(0, 4096) }
             $hex = $process.ExitCode.ToString('X8')
-            throw "Legacy installation failed (exit $($process.ExitCode), 0x$hex): $detail"
+            $failure = [Exception]::new("Legacy provisioning failed (exit $($process.ExitCode), 0x$hex): $detail")
+            $failure.Data['WorkerLogonDenied'] = $detail.Contains('[HS_WORKER_LOGON_DENIED]')
+            throw $failure
         }
     } finally { $process.Dispose() }
 
@@ -169,26 +240,34 @@ try {
         -DisplayName 'HyperShell Windows Legacy' -StartupType Manual)
     $serviceCreated = $true
     Start-Service -Name $name
-    Write-Output 'HyperShell Legacy installed. Use an explicit windows-legacy or custom Profile as the approved caller.'
-    Write-Output ("Installed worker: {0} ({1})" -f $worker.Name, $worker.SID.Value)
-    Write-Warning 'Before running Legacy workloads, have the policy administrator verify that this worker SID has SeInteractiveLogonRight and is not covered by SeDenyInteractiveLogonRight in effective policy.'
+    Write-Output 'HyperShell Legacy installed. Use --profile windows-legacy or a compatible profile.'
+    Write-Output ("Registered worker: {0} ({1})" -f $worker.Name, $worker.SID.Value)
+
+    if (Test-Path (Join-Path $root 'worker-logon-grant')) {
+        Write-Output 'Granted SeInteractiveLogonRight to the new Legacy worker only.'
+    }
+    Write-Output 'Legacy worker interactive logon verified.'
+
     Write-Warning 'Give the agent exclusive use of the workspace until its tasks and permission cleanup finish. Pause writes, moves, replacements, and permission changes from host editors, Git, and sync tools. Allowed deletions affect the host files.'
 } catch {
     $failure = $_
-    if ($serviceCreated) {
-        # Preserve all bindings if the live service cannot be stopped or its
-        # journals cannot certify a clean uninstall.
-        & $PSCommandPath -Remove
-    } else {
-        if ($worker) { Remove-LocalUser -SID $worker.SID }
-        if ($created -contains $root) {
-            foreach ($leaf in 'hypershell.exe', 'installation-v2', 'worker-dpapi-v1') {
-                $file = Join-Path $root $leaf
-                if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
+    try {
+        if ($serviceCreated) {
+            # Preserve all bindings if the live service cannot be stopped or its
+            # journals cannot certify a clean uninstall.
+            & $PSCommandPath -Remove
+        } else {
+            if ($worker -and ($created -contains $root)) { Revoke-WorkerLogon }
+            if ($worker) { Remove-LocalUser -SID $worker.SID }
+            if ($created -contains $root) {
+                foreach ($leaf in 'hypershell.exe', 'installation-v2', 'worker-dpapi-v1', 'worker-logon-grant') {
+                    $file = Join-Path $root $leaf
+                    if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
+                }
             }
+            Remove-ExactDirectories $created
         }
-        Remove-ExactDirectories $created
-    }
+    } catch { Write-Warning "Legacy rollback incomplete. $_" }
     throw $failure
 } finally {
     $generator.Dispose()

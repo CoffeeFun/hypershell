@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import re
 import socket
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -933,6 +934,24 @@ def main() -> int:
             if not workspace_smoke_passed(workspace, sandbox.returncode, sandbox.stdout):
                 sys.stderr.buffer.write(sandbox.stderr)
                 parser.exit(1, f"FAIL: {mode} CLI profile launch or filesystem enforcement\n")
+
+            if selector in ("windows-legacy", "windows-tool-execution"):
+                # Exercise an image created after setup, from a different launcher cwd.
+                tool = workspace / "local tool.exe"
+                shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe", tool)
+                try:
+                    launcher_env = os.environ.copy()
+                    launcher_env["PATH"] = str(workspace) + os.pathsep + launcher_env.get("PATH", "")
+                    for command in ("whoami", "local tool", r".\local tool.exe", str(tool)):
+                        direct = subprocess.run(
+                            [*cli, *profile_args, "--", command],
+                            cwd=workspace.parent, env=launcher_env, capture_output=True, timeout=30,
+                        )
+                        if direct.returncode or not direct.stdout.strip():
+                            sys.stderr.buffer.write(direct.stderr)
+                            parser.exit(1, f"FAIL: {mode} dynamic executable {command!r}\n")
+                finally:
+                    tool.unlink()
 
             missing = str(workspace / "missing.exe")
             failed = subprocess.run(

@@ -198,6 +198,12 @@ fn report_network(report: &mut Value, document: &PolicyDocumentV1) {
             "direct_egress": network.egress.default,
             "system_dns": network.dns,
         });
+    } else if document.legacy_host_network() {
+        report["network_contract"] = json!({
+            "direct_ingress": "host",
+            "direct_egress": "host",
+            "system_dns": "inherit",
+        });
     } else if document.network.as_ref().is_some_and(|n| !n.is_offline()) {
         report["deferred"]["network"] = json!("deferred");
     }
@@ -221,7 +227,9 @@ fn explain_preparation(
     report["native_backend"] = json!(descriptor);
     report["probe"] = json!(probe);
 
-    if declaration.document().legacy_network().is_none() {
+    if declaration.document().legacy_network().is_none()
+        && !declaration.document().legacy_host_network()
+    {
         report["preparation_argv"] = json!([declaration.document().preparation_entry()]);
     }
     let diagnostics = runtime.inspect_policy(Arc::new(snapshot));

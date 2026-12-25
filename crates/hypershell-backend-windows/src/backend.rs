@@ -134,7 +134,8 @@ impl WindowsLegacyBackend {
         job: &JobSpec,
         inspection: bool,
     ) -> Result<Box<dyn PreparedTask>, ExecutionError> {
-        if job.snapshot.declaration().legacy_network().is_none() {
+        let declaration = job.snapshot.declaration();
+        if declaration.legacy_network().is_none() && !declaration.legacy_host_network() {
             return Err(ExecutionError::Unsupported(
                 "windows.legacy requires an explicit Legacy policy with inherited DNS and enforceable static direct traffic".into(),
             ));

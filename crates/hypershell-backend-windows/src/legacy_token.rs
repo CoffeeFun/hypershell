@@ -174,20 +174,26 @@ pub(crate) fn is_local_system(token: BorrowedHandle<'_>) -> io::Result<bool> {
     Ok(sid == RawSid::new(5, [18]).bytes())
 }
 
+pub(crate) fn verify_user_sid(token: BorrowedHandle<'_>, expected: &[u8; 28]) -> io::Result<()> {
+    let info = query(token, TokenUser)?;
+    if info.sid(info.read::<TOKEN_USER>(0)?.User.Sid)? != expected {
+        return Err(invalid("unexpected Legacy token user SID"));
+    }
+    Ok(())
+}
+
 /// Must receive the OS-authenticated local transport token, not request data.
 pub(crate) fn verify_installed_caller(
     token: BorrowedHandle<'_>,
     expected: &[u8; 28],
 ) -> io::Result<()> {
-    let info = query(token, TokenUser)?;
-    let sid = info.sid(info.read::<TOKEN_USER>(0)?.User.Sid)?;
+    verify_user_sid(token, expected)?;
     let level = query(token, TokenIntegrityLevel)?;
     let label = level.sid(level.read::<TOKEN_MANDATORY_LABEL>(0)?.Label.Sid)?;
     let integrity = label
         .get(8..12)
         .map(|rid| u32::from_le_bytes(rid.try_into().unwrap()));
-    if sid != expected
-        || !label.starts_with(&[1, 1, 0, 0, 0, 0, 0, 16])
+    if !label.starts_with(&[1, 1, 0, 0, 0, 0, 0, 16])
         || !integrity.is_some_and(|rid| rid >= 0x2000)
         || scalar(token, TokenIsAppContainer)? != 0
         || !query(token, TokenRestrictedSids)?.groups()?.is_empty()

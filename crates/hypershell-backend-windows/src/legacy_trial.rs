@@ -374,25 +374,33 @@ impl TrialPrepared {
             .then(|| resolve_program(&job.argv[0], workspace))
             .transpose()?;
         let wall_time_ms = job.snapshot.limits().timeout_ms();
+        let host = job.snapshot.declaration().legacy_host_network();
         let direct_deny = job
             .snapshot
             .declaration()
             .network
             .as_ref()
             .is_some_and(|network| network.is_legacy_direct_deny());
+        let mut controls = crate::backend::legacy_controls(true);
+        if host {
+            use hypershell_core::backend::ControlSupport;
+            for name in ["network", "windows.legacy.direct_network"] {
+                controls.insert(name.into(), ControlSupport::Unsupported);
+            }
+        }
         Ok(Self {
             job,
             program,
             report: PreparationReport {
                 backend: "windows.legacy",
                 cleanup_scope: CleanupScope::ProcessTree,
-                controls: crate::backend::legacy_controls(true),
+                controls,
                 details: crate::backend::legacy_boundary_details(serde_json::json!({
                     "resource_budget": {"resources": resources, "wall_time_ms": wall_time_ms},
                 })),
             },
             effective: crate::backend::legacy_boundary_details(serde_json::json!({
-                "direct_network": if direct_deny { "deny" } else { "restricted" },
+                "direct_network": if host { "host" } else if direct_deny { "deny" } else { "restricted" },
                 "resources": resources,
                 "wall_time_ms": wall_time_ms,
                 "live_checks_at_launch": true,
@@ -980,7 +988,8 @@ impl<'a> TrialCoordinator<'a> {
             self.installed.worker_sid(),
             self.installed.installation_id(),
         )?;
-        let lease = self.installed.arm_lease(peer, words, |sid, cap| {
+        let fenced = !snapshot.declaration().legacy_host_network();
+        let lease = self.installed.arm_lease(peer, words, fenced, |sid, cap| {
             plan_exact(&receipt.workspace, &extra_roots, &plan, sid, cap, &caller)
         });
         let lease = match lease {
@@ -1072,7 +1081,9 @@ impl<'a> TrialCoordinator<'a> {
         if declaration.document_hash() != request.document_hash {
             return Err(refused("Legacy policy digest does not match the frozen source").into());
         }
-        if declaration.document().legacy_network().is_none() {
+        if declaration.document().legacy_network().is_none()
+            && !declaration.document().legacy_host_network()
+        {
             return Err(refused("Legacy policy is not enforceable by this backend").into());
         }
         let job_restrictions = serde_json::from_slice(&restrictions)
@@ -1102,7 +1113,13 @@ impl<'a> TrialCoordinator<'a> {
             .map_err(|error| {
                 TrialFailure::Other(io::Error::other(error.to_string()), Duration::ZERO)
             })?;
-        let worker = self.installed.open_worker_primary(peer)?;
+        let worker = self.installed.open_worker_primary(peer).map_err(|error| {
+            if crate::legacy_account_secret::logon_denied(&error) {
+                refused("[HS_WORKER_LOGON_DENIED] Windows policy denied worker logon (1385)")
+            } else {
+                error
+            }
+        })?;
         let logon = crate::legacy_token::logon_sid_text(worker.as_handle())?;
         let words = random_cap()?;
         let [a, b, c, d] = words;
@@ -1158,12 +1175,10 @@ impl<'a> TrialCoordinator<'a> {
                     request.timeout_ms.map(Duration::from_millis),
                     request.max_output_bytes,
                 );
-                let network = snapshot
-                    .declaration()
-                    .network
-                    .as_ref()
-                    .ok_or_else(|| refused("Legacy policy is missing a network declaration"))?;
-                let _static_network = ingress.open_static(program, &logon, network)?;
+                let _static_network = match snapshot.declaration().legacy_network() {
+                    Some(network) => ingress.open_static(program, &logon, network)?,
+                    None => None,
+                };
                 reaped = false;
                 crate::legacy_run_guard::capture_job(
                     &job,
@@ -1230,26 +1245,24 @@ fn merge_profile_environment(
         {
             continue;
         }
-        if matches!(
-            name.to_ascii_uppercase().as_str(),
-            "SYSTEMROOT"
-                | "APPDATA"
-                | "HOME"
-                | "LOCALAPPDATA"
-                | "TEMP"
-                | "TMP"
-                | "USERPROFILE"
-                | "PATH"
-                | "PATHEXT"
-        ) {
-            // Compiler SANDBOX_TMP is the job scratch root; launch binds the
-            // per-task child. Both name this job's private directory.
-            if same_private_root(value, scratch, scratch_root) {
+        match name.to_ascii_uppercase().as_str() {
+            "APPDATA" | "HOME" | "LOCALAPPDATA" | "TEMP" | "TMP" | "USERPROFILE" => {
+                // The compiler binds SANDBOX_TMP to the root; launch uses a job-private child.
+                if same_private_root(value, scratch, scratch_root) {
+                    continue;
+                }
+                if !crate::legacy_file_plan::local_path_within(Path::new(value), snapshot.workspace_root())? {
+                    return Err(refused("Legacy directory override requires a workspace-local path"));
+                }
+                if let Some((_, current)) = values.iter_mut().find(|(existing, _)| existing.eq_ignore_ascii_case(key)) {
+                    *current = legacy_launch::environment_path(Path::new(value))?;
+                }
                 continue;
             }
-            return Err(refused(
-                "Legacy profile environment conflicts with a reserved system key",
-            ));
+            "SYSTEMROOT" | "PATH" | "PATHEXT" => {
+                return Err(refused("Legacy profile environment conflicts with a reserved system key"));
+            }
+            _ => {}
         }
         if let Some((_, current)) = values
             .iter()
@@ -1573,6 +1586,21 @@ denylist = [['C:\fixture\payload.exe', "blocked"]]
             .map(|(_, value)| PathBuf::from(value))
             .unwrap();
         assert_eq!(temp, task);
+        let state = workspace.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let host = source.replace("[identity.environment]", "[identity.environment]\nHOME = \"${WORKSPACE}/state\"");
+        let (before, after) = host.split_once("[network]").unwrap();
+        let after = after.split_once("[resources]").unwrap().1;
+        let host = format!("{before}[resources]{after}").replace(", \"windows.legacy.direct_network\"", "");
+        let host_snapshot = compile(&host);
+        assert!(host_snapshot.declaration().legacy_host_network());
+        let mut environment = legacy_launch::private_environment(Path::new(&system), &task).unwrap();
+        merge_profile_environment(&mut environment, &host_snapshot, &task, host_snapshot.job_scratch_root()).unwrap();
+        let home = environment.iter().find(|(key, _)| key.eq_ignore_ascii_case("HOME")).unwrap();
+        assert!(crate::legacy_file_plan::same_local_path(Path::new(&home.1), &state).unwrap());
+        let invalid = host.replace("${WORKSPACE}/state", r"C:/outside");
+        let invalid = compile(&invalid);
+        assert!(merge_profile_environment(&mut environment, &invalid, &task, invalid.job_scratch_root()).is_err());
         let custom = source.replace("ingress_default = \"deny\"", "ingress_default = \"allow\"");
         let custom = format!("# private-source-marker\n{custom}");
         let enabled = compile(&custom);

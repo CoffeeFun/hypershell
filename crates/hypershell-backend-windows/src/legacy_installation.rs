@@ -84,17 +84,26 @@ impl InstallRecord {
         Ok(record)
     }
 
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn verify_caller(&self, allow_domain: bool) -> io::Result<()> {
+        let worker = legacy_identity::pinned_sid(&self.account_sid)?;
+        let caller = legacy_identity::pinned_sid(&self.caller_sid)?;
+        if worker[..24] != caller[..24] && !allow_domain {
+            return Err(invalid("domain caller requires -AllowDomainCaller"));
+        }
+        legacy_identity::verify_caller(&self.caller_sid)
+    }
+
     fn encode(&self) -> io::Result<Vec<u8>> {
         legacy_identity::validate_binding(&self.account, &self.account_sid)?;
         let worker = legacy_identity::pinned_sid(&self.account_sid)?;
         let caller = legacy_identity::pinned_sid(&self.caller_sid)?;
         if caller == worker
-            || caller[..24] != worker[..24]
             || self.runs.file_index == 0
             || !valid_installation_id(&self.installation_id)
         {
             return Err(invalid(
-                "installation requires distinct single-machine caller and worker SIDs",
+                "installation requires distinct caller and worker SIDs and valid metadata",
             ));
         }
         let wire = InstallWire {
@@ -347,6 +356,11 @@ impl InstalledController {
     }
 
     #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn installed_caller(&self) -> &str {
+        &self.caller_text
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn installation_id(&self) -> &str {
         &self.installation_id
     }
@@ -386,10 +400,11 @@ impl InstalledController {
         &self,
         peer: &crate::legacy_local_pipe::AuthenticatedPeer,
         capability: [u32; 4],
+        enforce_network: bool,
         plan: impl FnOnce(&[u8; 28], [u32; 4]) -> io::Result<PlannedAcl>,
     ) -> io::Result<LegacyRunLease<'_>> {
         let (journal, name, sid) = self.authorize_local_peer(peer.token())?;
-        LegacyRunLease::arm(journal, name, sid, capability, plan)
+        LegacyRunLease::arm(journal, name, sid, capability, enforce_network, plan)
     }
 }
 
@@ -447,7 +462,10 @@ mod tests {
         binding.caller_sid = binding.account_sid.clone();
         assert!(binding.encode().is_err());
         binding.caller_sid = "S-1-5-21-13-13-13-1002".into();
-        assert!(binding.encode().is_err());
+        let wire = binding.encode().unwrap();
+        assert_eq!(InstallRecord::decode(&wire).unwrap(), binding);
+        #[cfg(feature = "legacy-dev-trial")]
+        assert!(binding.verify_caller(false).is_err());
         binding.caller_sid = "S-1-5-21-11-12-13-1002".into();
         binding.installation_id = "zz".repeat(16);
         assert!(binding.encode().is_err());

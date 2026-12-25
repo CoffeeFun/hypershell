@@ -350,6 +350,7 @@ impl<'a> LegacyRunLease<'a> {
         account: &str,
         expected_sid: &str,
         capability: [u32; 4],
+        enforce_network: bool,
         plan_for: impl FnOnce(&[u8; 28], [u32; 4]) -> io::Result<PlannedAcl>,
     ) -> io::Result<Self> {
         if capability == [0; 4] {
@@ -384,7 +385,8 @@ impl<'a> LegacyRunLease<'a> {
             }
             journal.write_before_install(&record)?;
             journal_written = true;
-            fence.install(expected_sid)
+            if enforce_network { fence.install(expected_sid)?; }
+            Ok(())
         });
         let files = match applied {
             Ok(files) => files,
@@ -452,7 +454,7 @@ impl<'a> LegacyRunGuard<'a> {
     ) -> io::Result<Self> {
         Ok(Self {
             job: Job::new()?,
-            lease: LegacyRunLease::arm(directory, account, expected_sid, capability, plan_for)?,
+            lease: LegacyRunLease::arm(directory, account, expected_sid, capability, true, plan_for)?,
             start_attempted: false,
         })
     }
