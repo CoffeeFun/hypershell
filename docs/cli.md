@@ -52,6 +52,10 @@ Linux 直接启动带 shebang 的脚本时，脚本应使用精确文件授权�
 
 Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模式使用 cgroup v2 用户委托。Linux 捕获的 stdout 和 stderr 默认共享 16 MiB 的合计预算，`--max-output-bytes N` 为本次运行指定合计字节数。相应的单路策略上限同时执行。CLI 在任务回收后回放捕获内容。 [资源管理模式](resources.md#资源管理模式) · [捕获输出预算](resources.md#捕获输出预算)
 
+使用 `windows.legacy` 时，`run` 实时转发 stdout 和 stderr，输出字节数按任务累计。`wall_time = "unlimited"` 仅取消运行时限，Profile 中配置的输出上限仍然生效。超出任一输出上限时，任务以 `output_limit` 终止，CLI 返回 125。
+
+对于需要持续输出的长期运行任务，可在自定义 `windows.legacy` Profile 的 `[resources]` 中将 `stdout_max` 或 `stderr_max` 设为 `"unlimited"`，取消对应的单路上限。即使两项都设为 `"unlimited"`，显式传入的 `--max-output-bytes N` 仍限制两路合计字节数。
+
 `run` 将载荷的非零退出码或运行终止原因写到 stderr。`run` 和 `check` 按 profile 的 `audit.enabled` 记录 JSONL。可用 `--audit-log PATH` 替代[默认路径](audit.md#默认目录)，关闭总开关时不写文件。`check --probe-only` 仅在传入路径时记录。普通日志存储故障时尽力向 stderr 输出，保留业务退出码。
 
 > **Linux 拒绝审计可能影响任务运行。** 使用 `run` 且 profile 启用 `audit.enabled` 和 `audit.record_denied` 时，HyperShell 默认尝试启用 Seccomp Notify。命中指定拒绝规则的线程需等待 HyperShell 应答。监听线程异常退出或有请求持续等待且监听器无进展时，HyperShell 会终止并回收当前任务。若要保留主审计并由内核直接拒绝，启动时加 `--no-seccomp-notify`。详见[适用规则和故障处理](audit.md#linux-运行时拒绝审计)。

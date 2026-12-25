@@ -674,6 +674,16 @@ fn main() -> ExitCode {
 mod cli_tests {
     use super::*;
 
+    #[test]
+    fn run_help_explains_output_limits() {
+        let help = HelpTopic::Run.help();
+        assert!(help.contains("combined stdout and stderr"));
+        assert!(help.contains("ends the job (output_limit)"));
+        assert!(help.lines().any(|line| {
+            line.trim_start().starts_with("125 ") && line.contains("output limit")
+        }));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn notify_opt_out_is_run_only_and_stops_at_the_payload() {
@@ -902,7 +912,7 @@ impl HelpTopic {
 const RUN_HELP: &str = concat!(
     "Usage: hypershell run [OPTIONS] [--] CMD [ARG...]\n",
     "\n",
-    "Run CMD under a sandbox profile. stdout and stderr are captured and bounded;\n",
+    "Run CMD under a sandbox profile. Output limits apply to the entire job.\n",
     "SIGINT/SIGTERM/SIGWINCH are forwarded; stdin stays closed unless --stdin.\n",
     "The payload starts at the first argument that is not an option; arguments\n",
     "after it, including flags, belong to the payload.\n",
@@ -920,7 +930,9 @@ const RUN_HELP: &str = concat!(
     "      --timeout-ms N           Set a per-job deadline in milliseconds.\n",
     "                               It cannot exceed the profile wall_time.\n",
     "                               Omit to inherit the profile deadline.\n",
-    "      --max-output-bytes N     Combined stdout/stderr budget. Exceeding it ends the job.\n",
+    "      --max-output-bytes N     Limit combined stdout and stderr to N bytes.\n",
+    "                               Per-stream profile limits still apply.\n",
+    "                               Excess output ends the job (output_limit).\n",
     "      --max-memory-bytes N     Memory budget (default 2 GiB)\n",
     "      --max-cpu-percent N      Whole-machine CPU share (1-100, default 50)\n",
     "      --max-processes N        Process budget (default 128)\n",
@@ -936,7 +948,7 @@ const RUN_HELP: &str = concat!(
     "Exit codes:\n",
     "  0      the payload exited successfully\n",
     "  124    the payload exceeded the profile wall_time or job timeout\n",
-    "  125    sandbox infrastructure failed before the payload ran\n",
+    "  125    output limit exceeded, sandbox failure, or cleanup failure\n",
     "  126    the profile was rejected or denied the workload\n",
     "  127    the payload executable is missing\n",
     "  other  codes pass through from the payload unchanged\n",
