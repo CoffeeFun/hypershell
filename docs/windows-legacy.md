@@ -107,13 +107,23 @@ access or bypass the broker's workspace and ACL checks.
 
 ### Wall time
 
-The built-in `windows-legacy` profile uses a 120-second wall time. To run
-without that deadline, copy the profile, change only `[resources]` →
-`wall_time = "unlimited"`, and pass that file to `--profile`. The broker
-compiles the submitted source for that job. Queue admission, cancellation,
-output and cleanup limits still apply. Use `--timeout-ms` for a single
-shorter run. An unlimited job can keep another workspace waiting until its
-independent [572-second admission deadline](#workspace-admission).
+The built-in `windows-legacy` profile uses a 120-second wall time. To
+change it, create a user profile with `hypershell profile init my-agent
+--from windows-legacy`, set `[resources].wall_time = "unlimited"`, then
+pass `my-agent` to `--profile`. The broker compiles the submitted source
+for that job. Queue admission, cancellation, output and cleanup limits still
+apply. Use `--timeout-ms` for a single shorter run. An unlimited job can
+keep another workspace waiting until its independent [572-second admission
+deadline](#workspace-admission).
+
+### Interactive terminal
+
+A Legacy-enabled build supports ConPTY when stdin, stdout and stderr are
+attached to the caller's console and no `--stdin` file is supplied. The
+service starts the workload with the existing restricted worker token and
+Job Object. Keyboard input and window resizing use the authenticated
+service connection. The combined terminal stream counts towards the
+stdout and overall output budgets.
 
 ### Run with a selected profile
 

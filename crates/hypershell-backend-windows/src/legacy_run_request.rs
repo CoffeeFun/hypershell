@@ -30,6 +30,10 @@ pub(crate) struct RunV2 {
     pub(crate) workspace: String,
     pub(crate) document_hash: String,
     pub(crate) stdin_length: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) interactive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) terminal_size: Option<[i16; 2]>,
     pub(crate) timeout_ms: Option<u64>,
     pub(crate) max_output_bytes: Option<u64>,
     #[serde(default)]
@@ -55,6 +59,10 @@ impl RunV2 {
         })
         .map_err(|_| invalid("invalid Legacy resource limits"))
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -111,10 +119,16 @@ fn validate(intent: &RunV2) -> io::Result<()> {
     intent.resources()?;
     if !valid_abs_path(&intent.program)
         || !valid_abs_path(&intent.workspace)
+        || (intent.interactive && (intent.stdin_length != 0 || intent.output != Delivery::Replay))
+        || intent.terminal_size.is_some_and(|size| {
+            !intent.interactive || !crate::terminal::valid_size(size)
+        })
         || intent.stdin_length as usize > MAX_INPUT
         || intent.timeout_ms == Some(0)
         || intent.max_output_bytes == Some(0)
-        || (intent.output != Delivery::Forward && intent.max_output_bytes.is_none())
+        || (!intent.interactive
+            && intent.output != Delivery::Forward
+            && intent.max_output_bytes.is_none())
         || !valid_hash(&intent.document_hash)
         || intent.policy_source_length == 0
         || intent.policy_source_length as usize > MAX_POLICY
@@ -168,6 +182,8 @@ pub(crate) fn test_request() -> RunV2 {
         workspace: r"C:\fixture\work".into(),
         document_hash: "48".repeat(32),
         stdin_length: 0,
+        interactive: false,
+        terminal_size: None,
         timeout_ms: None,
         max_output_bytes: None,
         max_memory_bytes: None,
@@ -243,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn only_forward_can_omit_a_finite_budget() {
+    fn only_forward_and_interactive_can_omit_a_finite_budget() {
         for output in [Delivery::Capture, Delivery::Replay, Delivery::Forward] {
             let mut value = RunV2 {
                 output,
@@ -254,6 +270,39 @@ mod tests {
             assert!(encode(&value).is_err());
             value.max_output_bytes = Some(128);
             assert_eq!(decode_run(&encode(&value).unwrap()).unwrap(), value);
+            value.interactive = true;
+            value.max_output_bytes = None;
+            assert_eq!(encode(&value).is_ok(), output == Delivery::Replay);
+        }
+    }
+
+    #[test]
+    fn interactive_request_cannot_carry_finite_stdin() {
+        let mut request = test_request();
+        request.output = Delivery::Replay;
+        request.max_output_bytes = Some(4096);
+        request.interactive = true;
+        assert_eq!(decode_run(&encode(&request).unwrap()).unwrap(), request);
+        request.stdin_length = 1;
+        assert!(encode(&request).is_err());
+        request.stdin_length = 0;
+        request.output = Delivery::Forward;
+        assert!(encode(&request).is_err());
+    }
+
+    #[test]
+    fn initial_terminal_size_is_optional_and_bounded() {
+        let mut request = test_request();
+        request.max_output_bytes = Some(4096);
+        request.output = Delivery::Replay;
+        request.terminal_size = Some([110, 34]);
+        assert!(encode(&request).is_err());
+
+        request.interactive = true;
+        assert_eq!(decode_run(&encode(&request).unwrap()).unwrap(), request);
+        for size in [[0, 24], [80, -1], [i16::MAX, i16::MAX]] {
+            request.terminal_size = Some(size);
+            assert!(encode(&request).is_err());
         }
     }
 

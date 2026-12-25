@@ -1,13 +1,22 @@
-use crate::{job::Job, spawn, LaunchRequest};
+use crate::{job::Job, spawn, terminal::{self, MxcConsole, Terminal}, LaunchRequest};
 use mxc_sdk::v1::WaitResult;
 use std::{
     io::{self, Read, Write},
-    os::windows::process::CommandExt,
-    process::{Child, Command, Stdio},
+    os::windows::{
+        io::{AsRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
     thread,
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::{
+    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::Threading::{GetExitCodeProcess, WaitForSingleObject, CREATE_NO_WINDOW},
+};
 
+// Keep temporary inheritable console handles out of host commands without a handle list.
+pub(crate) static START_LOCK: Mutex<()> = Mutex::new(());
 const REQUEST_MAX: usize = 8 * 1024 * 1024;
 // The initial word is the workload PID. Zero introduces a bounded diagnostic.
 pub(crate) const LAUNCH_ERROR_PID: u32 = 0;
@@ -30,8 +39,41 @@ fn check_size(len: usize) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn start(job: &Job, payload: Vec<u8>, stdin: &Option<Vec<u8>>) -> io::Result<Child> {
+pub(crate) struct Started {
+    pub process: OwnedHandle,
+    pub stdout: Box<dyn Read + Send>,
+    pub stderr: Option<Box<dyn Read + Send>>,
+    pub status: Option<io::PipeReader>,
+    pub terminal: Option<(Arc<Terminal>, MxcConsole)>,
+}
+
+pub(crate) fn try_exit(process: &OwnedHandle) -> io::Result<Option<i32>> {
+    let handle = process.as_raw_handle();
+    // SAFETY: the owned process handle stays live for both calls.
+    match unsafe { WaitForSingleObject(handle, 0) } {
+        WAIT_TIMEOUT => Ok(None),
+        WAIT_OBJECT_0 => {
+            let mut status = 0;
+            if unsafe { GetExitCodeProcess(handle, &mut status) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Some(status as i32))
+        }
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+pub(crate) fn start(
+    job: &Job,
+    payload: Vec<u8>,
+    stdin: &Option<Vec<u8>>,
+    interactive: bool,
+) -> io::Result<Started> {
     check_size(payload.len())?;
+    let _start = START_LOCK.lock().unwrap();
+    if interactive {
+        return terminal::start_mxc(job, payload);
+    }
     let mut helper = Command::new(std::env::current_exe()?)
         .arg("--__hypershell-mxc")
         .creation_flags(CREATE_NO_WINDOW)
@@ -47,17 +89,23 @@ pub(crate) fn start(job: &Job, payload: Vec<u8>, stdin: &Option<Vec<u8>>) -> io:
     // The helper waits for the framed request, task input and EOF before launch.
     let mut input = helper.stdin.take().expect("launcher stdin is piped");
     let stdin = stdin.clone();
+    let stdout = Box::new(helper.stdout.take().expect("launcher stdout is piped"));
+    let stderr = Box::new(helper.stderr.take().expect("launcher stderr is piped"));
     thread::spawn(move || {
         let result = input
             .write_all(&(payload.len() as u32).to_le_bytes())
             .and_then(|()| input.write_all(&payload));
-        if result.is_ok() {
-            if let Some(stdin) = stdin {
-                let _ = input.write_all(&stdin);
-            }
+        if let (Ok(()), Some(stdin)) = (result, stdin) {
+            let _ = input.write_all(&stdin);
         }
     });
-    Ok(helper)
+    Ok(Started {
+        process: helper.into(),
+        stdout,
+        stderr: Some(stderr),
+        status: None,
+        terminal: None,
+    })
 }
 
 // The helper's stdout can buffer partial lines. Forward each read before
@@ -76,8 +124,10 @@ fn relay(mut input: impl Read, mut output: impl Write, buffer: &mut [u8]) -> io:
 }
 
 pub fn run_helper() -> io::Result<()> {
-    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("proxy")) {
-        return crate::peer::serve();
+    match std::env::args().nth(2).as_deref() {
+        Some("proxy") => return crate::peer::serve(),
+        Some("terminal") => return terminal::run_mxc_helper(),
+        _ => {}
     }
     let mut input = io::stdin().lock();
     let mut length = [0; 4];
@@ -92,6 +142,12 @@ pub fn run_helper() -> io::Result<()> {
     let mut data = vec![0; length as usize];
     input.read_exact(&mut data)?;
     let request: LaunchRequest = serde_json::from_slice(&data)?;
+    if request.terminal {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "MXC terminal requests require a console",
+        ));
+    }
     let mut payload = Vec::new();
     // Python jobs prepend a length and serialized task to the caller's
     // stdin. This internal bound covers the combined launcher payload.
@@ -212,6 +268,7 @@ mod tests {
     #[test]
     fn preparation_limits_the_encoded_request_including_json_escapes() {
         let mut request = LaunchRequest {
+            terminal: false,
             ingress: true,
             network: crate::network_plan::LaunchNetwork::Proxy {
                 url: "http://127.0.0.1:54321".into(),

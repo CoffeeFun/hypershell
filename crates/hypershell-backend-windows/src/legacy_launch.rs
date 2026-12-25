@@ -22,6 +22,7 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
     System::{
+        Console::HPCON,
         JobObjects::{
             IsProcessInJob, JobObjectExtendedLimitInformation, QueryInformationJobObject,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
@@ -35,7 +36,7 @@ use windows_sys::Win32::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED,
             CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
             PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-            STARTF_USESTDHANDLES, STARTUPINFOEXW,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
         },
     },
 };
@@ -276,6 +277,26 @@ pub(crate) fn start(
     launch: Launch<'_>,
     pipes: StdioPipes<'_>,
 ) -> io::Result<StartedProcess> {
+    start_with_stdio(token, job, launch, Some(pipes), None)
+}
+
+#[cfg(feature = "legacy-dev-trial")]
+pub(crate) fn start_terminal(
+    token: BorrowedHandle<'_>,
+    job: BorrowedHandle<'_>,
+    launch: Launch<'_>,
+    console: HPCON,
+) -> io::Result<StartedProcess> {
+    start_with_stdio(token, job, launch, None, Some(console))
+}
+
+fn start_with_stdio(
+    token: BorrowedHandle<'_>,
+    job: BorrowedHandle<'_>,
+    launch: Launch<'_>,
+    pipes: Option<StdioPipes<'_>>,
+    console: Option<HPCON>,
+) -> io::Result<StartedProcess> {
     let program = local_path(launch.program)?;
     if !launch
         .program
@@ -290,34 +311,37 @@ pub(crate) fn start(
     let environment = environment_block(launch.environment)?;
     validate_job(job)?;
 
-    let stdio = [pipes.stdin, pipes.stdout, pipes.stderr];
-    let mut allowed = Vec::with_capacity(stdio.len());
-    for handle in stdio {
-        let raw = handle.as_raw_handle();
-        let mut flags = 0;
-        // SAFETY: caller owns each live pipe handle for the duration of the call.
-        if unsafe { GetHandleInformation(raw, &mut flags) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: raw was just validated by GetHandleInformation.
-        if flags & HANDLE_FLAG_INHERIT == 0 || unsafe { GetFileType(raw) } != FILE_TYPE_PIPE {
-            return Err(invalid("legacy stdio requires inheritable pipe handles"));
-        }
-        if !allowed.contains(&raw) {
-            allowed.push(raw);
+    let mut allowed = Vec::with_capacity(3);
+    if let Some(ref pipes) = pipes {
+        for handle in [pipes.stdin, pipes.stdout, pipes.stderr] {
+            let raw = handle.as_raw_handle();
+            let mut flags = 0;
+            // SAFETY: caller owns each live pipe handle for the duration of the call.
+            if unsafe { GetHandleInformation(raw, &mut flags) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: raw was just validated by GetHandleInformation.
+            if flags & HANDLE_FLAG_INHERIT == 0 || unsafe { GetFileType(raw) } != FILE_TYPE_PIPE {
+                return Err(invalid("legacy stdio requires inheritable pipe handles"));
+            }
+            if !allowed.contains(&raw) {
+                allowed.push(raw);
+            }
         }
     }
     // Both arrays must outlive CreateProcessAsUserW. The Job is not in the
     // inherited handle list: the kernel enrolls the process, not its handle table.
     let jobs = [job.as_raw_handle()];
-    let mut attributes = AttributeList::with_handles_and_job(&allowed, &jobs)?;
+    let mut attributes = AttributeList::with_handles_and_job(&allowed, &jobs, console)?;
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.lpDesktop = desktop.as_ptr().cast_mut();
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = pipes.stdin.as_raw_handle();
-    startup.StartupInfo.hStdOutput = pipes.stdout.as_raw_handle();
-    startup.StartupInfo.hStdError = pipes.stderr.as_raw_handle();
+    if let Some(pipes) = pipes {
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = pipes.stdin.as_raw_handle();
+        startup.StartupInfo.hStdOutput = pipes.stdout.as_raw_handle();
+        startup.StartupInfo.hStdError = pipes.stderr.as_raw_handle();
+    }
     startup.lpAttributeList = attributes.as_mut_ptr();
 
     let mut info = PROCESS_INFORMATION::default();
@@ -331,11 +355,15 @@ pub(crate) fn start(
             argv.as_mut_ptr(),
             null(),
             null(),
-            1,
+            i32::from(console.is_none()),
             EXTENDED_STARTUPINFO_PRESENT
                 | CREATE_SUSPENDED
                 | CREATE_UNICODE_ENVIRONMENT
-                | CREATE_NO_WINDOW,
+                | if console.is_none() {
+                    CREATE_NO_WINDOW
+                } else {
+                    0
+                },
             environment.as_ptr().cast(),
             cwd.as_ptr(),
             &startup.StartupInfo,
@@ -479,7 +507,11 @@ fn terminate_and_reap(process: BorrowedHandle<'_>) -> io::Result<()> {
 
 struct AttributeList(Vec<usize>);
 impl AttributeList {
-    fn with_handles_and_job(handles: &[HANDLE], job: &[HANDLE; 1]) -> io::Result<Self> {
+    fn with_handles_and_job(
+        handles: &[HANDLE],
+        job: &[HANDLE; 1],
+        console: Option<HPCON>,
+    ) -> io::Result<Self> {
         let mut size = 0;
         // SAFETY: null list with a size pointer requests the required allocation.
         if unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) } != 0 {
@@ -503,13 +535,26 @@ impl AttributeList {
         let mut list = Self(storage);
         // SAFETY: list is initialized; handles is the exact live allowlist.
         // handles must live through CreateProcessAsUserW (and do in start).
+        let (attribute, value, size) = if let Some(console) = console {
+            (
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                console as *const _,
+                size_of::<HPCON>(),
+            )
+        } else {
+            (
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles.as_ptr().cast(),
+                size_of_val(handles),
+            )
+        };
         if unsafe {
             UpdateProcThreadAttribute(
                 list.as_mut_ptr(),
                 0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                handles.as_ptr().cast(),
-                size_of_val(handles),
+                attribute as usize,
+                value,
+                size,
                 null_mut(),
                 null(),
             )

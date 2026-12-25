@@ -347,6 +347,43 @@ impl LocalPipe {
     }
 
     #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn terminal_input(
+        &self,
+        verify: impl Fn(&AuthenticatedPeer) -> io::Result<()>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let raw = self.0.as_raw_handle();
+        let mut available = 0;
+        if unsafe { PeekNamedPipe(raw, null_mut(), 0, null_mut(), &mut available, null_mut()) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if available == 0 {
+            return Ok(None);
+        }
+        let mut frame = vec![0; crate::terminal::MAX_FRAME];
+        let mut read = 0;
+        if unsafe {
+            ReadFile(
+                raw,
+                frame.as_mut_ptr(),
+                frame.len() as u32,
+                &mut read,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        frame.truncate(read as usize);
+        verify(&self.last_writer()?)?;
+        if frame == b"HSLCAN1\0" {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        crate::terminal::validate_input(&frame)?;
+        Ok(Some(frame))
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn reply_trial(&self, message: &[u8], budget: Duration) -> io::Result<()> {
         let started = Instant::now();
         self.write_trial_frame(message, started, budget)?;
@@ -603,6 +640,7 @@ pub(crate) fn call_trial(
     max_reply: usize,
     admission_budget: Duration,
     wall: Option<Duration>,
+    terminal_input: Option<&std::sync::mpsc::Receiver<Vec<u8>>>,
     cancelled: impl Fn() -> bool,
     mut started: impl FnMut(u32),
     mut on_output: impl FnMut(bool, &[u8]) -> io::Result<()>,
@@ -644,13 +682,43 @@ pub(crate) fn call_trial(
     }
     let receive_start = Instant::now();
     let mut cancel_budget = None;
-    let mut read = |data: &mut [u8], budget: Duration| -> io::Result<()> {
+    let mut pending = None;
+    let mut read = |data: &mut [u8], budget: Duration, live: bool| -> io::Result<()> {
         let mut offset = 0;
         while offset < data.len() {
             if cancel_budget.is_none() && cancelled() {
                 let until = bounded_reply(budget, receive_start.elapsed());
                 write_wait(raw, CANCEL, receive_start, until)?;
                 cancel_budget = Some(until);
+            }
+            if live && cancel_budget.is_none() {
+                if let Some(receiver) = terminal_input {
+                    if pending.is_none() {
+                        pending = receiver.try_recv().ok();
+                    }
+                    if let Some(frame) = &pending {
+                        let mut written = 0;
+                        if unsafe {
+                            WriteFile(
+                                raw,
+                                frame.as_ptr(),
+                                frame.len() as u32,
+                                &mut written,
+                                null_mut(),
+                            )
+                        } == 0
+                        {
+                            let error = io::Error::last_os_error();
+                            if error.raw_os_error() != Some(ERROR_NO_DATA as i32) {
+                                return Err(error);
+                            }
+                        } else if written as usize == frame.len() {
+                            pending = None;
+                        } else if written != 0 {
+                            return Err(io::Error::other("partial Legacy terminal input message"));
+                        }
+                    }
+                }
             }
             let receive_budget = cancel_budget.unwrap_or(budget).min(budget);
             if receive_start.elapsed() >= receive_budget {
@@ -691,7 +759,7 @@ pub(crate) fn call_trial(
     let mut budget = admission_budget;
     loop {
         let mut size = [0; 4];
-        read(&mut size, budget)?;
+        read(&mut size, budget, reported)?;
         let bytes = u32::from_le_bytes(size) as usize;
         let frame_limit = max_reply.max(16 + CHUNK);
         if bytes == 0 || bytes > frame_limit {
@@ -701,7 +769,11 @@ pub(crate) fn call_trial(
             ));
         }
         let mut content = vec![0; bytes];
-        read(&mut content, bounded_reply(budget, receive_start.elapsed()))?;
+        read(
+            &mut content,
+            bounded_reply(budget, receive_start.elapsed()),
+            reported,
+        )?;
         verify_peer(raw, pid, &expected_pid)?;
         if content.len() == 12 && content.starts_with(b"HSLPID1\0") {
             let child = u32::from_le_bytes(content[8..12].try_into().unwrap());

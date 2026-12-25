@@ -29,7 +29,7 @@ from git_fixture import GIT_CASES, details, dirty_repo, git_output, host_git, ma
 
 
 def legacy_command(runtime, workspace, executable, *args):
-    # Legacy counts all existing objects, including the workspace root. Repos
+    # Conservatively keep Git fixtures within the exact ACL target bound. Repos
     # have no default Git templates, and the installation stays outside them.
     if 1 + sum(1 for _ in workspace.rglob("*")) > 16384:
         raise RuntimeError(f"fixture exceeds the Legacy object limit: {workspace}")
