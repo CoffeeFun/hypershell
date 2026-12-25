@@ -457,10 +457,39 @@ print(state[0].effective, state[0].permitted, state[0].inheritable,
         self.assertEqual((cli.returncode, cli.stdout), (125, b"x" * 13), cli.stderr)
         self.assert_released()
 
+    @staticmethod
+    def online_cpus():
+        return len(re.findall(r"^cpu[0-9]+ ", Path("/proc/stat").read_text(), re.MULTILINE))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux CPU affinity")
+    def test_cpu_quota_ignores_caller_affinity(self):
+        online = self.online_cpus()
+        if online == 1:
+            self.skipTest("requires multiple online CPUs")
+        allowed = os.sched_getaffinity(0)
+        try:
+            os.sched_setaffinity(0, {min(allowed)})
+            client = self.client()
+        finally:
+            os.sched_setaffinity(0, allowed)
+        self.require_execution(client)
+        # A 20% machine ceiling keeps the same three cases on any host.
+        policy = self.register(client, source=self.resource_source(cpu_max=f"{online * 20}%"))
+        argv = [PYTHON, "-I", "-S", "-c", "pass"]
+        for options, percent in (({}, 20), ({"max_cpu_percent": 10}, 10)):
+            with self.subTest(options=options):
+                started = self.start(client, policy, argv, **options)
+                self.assertEqual(self.done(client, started)["exit_code"], 0)
+                limits = started["enforcement"]["details"]["cgroup_limits"]
+                self.assertEqual(limits["cpu_quota_usec"], online * percent * 1000)
+        with self.assertRaisesRegex(HypershellError, "max_cpu_percent"):
+            self.start(client, policy, argv, max_cpu_percent=30)
+        self.assert_released()
+
     def test_running_job_reads_back_real_cgroup_limits_and_removes_its_leaf(self):
         client = self.client()
         self.require_execution(client)
-        online = os.sysconf("SC_NPROCESSORS_ONLN")
+        online = self.online_cpus()
         source = self.resource_source(memory_max="128MiB", swap_max="0B", pids_max=32,
                                       cpu_max=f"{online * 20}%", wall_time="unlimited")
         policy = self.register(client, source=source)

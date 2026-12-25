@@ -47,14 +47,12 @@ impl CgroupResourceLimits {
                 ))
             };
         }
-        // sysconf counts all online CPUs, independent of the caller's affinity.
-        let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
-        if online <= 0 {
-            return Err(LaunchError::InvalidPlan(
-                "cannot determine online CPUs".into(),
-            ));
-        }
-        let limits = Self::effective(profile, job, online as u64)?;
+        // musl's sysconf counts only CPUs in the caller's affinity mask.
+        let cpus = fs::read_to_string("/sys/devices/system/cpu/online")
+            .map_err(|e| LaunchError::InvalidPlan(format!("cannot read online CPUs: {e}")))?;
+        let online = count_online_cpus(&cpus)
+            .ok_or_else(|| LaunchError::InvalidPlan("invalid online CPU list".into()))?;
+        let limits = Self::effective(profile, job, online)?;
         // Private PID mode adds a host-side anchor and PID 1 before exec.
         if private_pid && limits.pids_max < 3 {
             return Err(LaunchError::InvalidPlan(
@@ -505,6 +503,23 @@ fn memory_limit(value: Option<u64>) -> Result<Option<u64>, LaunchError> {
     Ok(Some(rounded))
 }
 
+// sysfs lists sorted, disjoint CPU IDs and inclusive ranges, e.g. 0-3,8,10-11.
+fn count_online_cpus(list: &str) -> Option<u64> {
+    let mut count = 0;
+    let mut previous = None;
+    for entry in list.trim().split(',') {
+        let (first, last) = entry.split_once('-').unwrap_or((entry, entry));
+        let first = first.parse::<u32>().ok()?;
+        let last = last.parse::<u32>().ok()?;
+        if first > last || previous.is_some_and(|end| first <= end) {
+            return None;
+        }
+        count += u64::from(last - first) + 1;
+        previous = Some(last);
+    }
+    Some(count)
+}
+
 fn memory_page_size() -> io::Result<u64> {
     // SAFETY: sysconf is a read-only process query.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -846,6 +861,15 @@ mod tests {
             .to_string();
         assert!(error.contains("max_memory_bytes"), "{error}");
         assert!(error.contains(&format!("{page} bytes")), "{error}");
+    }
+
+    #[test]
+    fn online_cpu_list_counts_ranges_and_rejects_invalid_input() {
+        assert_eq!(count_online_cpus("7\n"), Some(1));
+        assert_eq!(count_online_cpus("0-3,8,10-11\n"), Some(7));
+        for list in ["", "0,", "0-x", "2-1", "0-3,3", "2,1", "4294967296"] {
+            assert_eq!(count_online_cpus(list), None, "{list:?}");
+        }
     }
 
     #[test]
