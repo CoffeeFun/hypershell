@@ -155,7 +155,7 @@ impl Fixture {
 
     fn default_log_run(&self) -> Command {
         let workspace = self.root.join("work");
-        fs::create_dir(&workspace).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_hypershell"));
         command
             .env("XDG_STATE_HOME", self.root.join("state"))
@@ -230,17 +230,28 @@ fn absent(events: &[Value], name: &str) {
 
 fn envelope(events: &[Value], scope: &str) {
     assert!(!events.is_empty());
-    let runtime_pid = events[0]["runtime_pid"].as_u64().expect("runtime PID");
-    assert!(runtime_pid > 0);
+    let hypershell_pid = events[0]["hypershell_pid"].as_u64().expect("runtime PID");
+    assert!(hypershell_pid > 0);
     for (index, event) in events.iter().enumerate() {
         assert_eq!(event["schema"], 1);
         assert_eq!(event["sequence"], (index + 1) as u64);
+        assert_eq!(event["module"], "sandbox");
+        assert_eq!(event["type"], "audit");
+        assert!(event.get("runtime_pid").is_none());
         assert_eq!(event["scope"], scope);
+        assert_eq!(
+            event["category"],
+            if event["source"] == "syscall-denials" {
+                "diagnostic"
+            } else {
+                "base"
+            }
+        );
         let current = event["timestamp_ms"]
             .as_u64()
             .expect("wall-clock milliseconds");
         assert!(current > 0);
-        assert_eq!(event["runtime_pid"], runtime_pid);
+        assert_eq!(event["hypershell_pid"], hypershell_pid);
     }
 }
 
@@ -278,6 +289,7 @@ except PermissionError as error:
 fn run_denial(fixture: &Fixture, flags: &[&str]) -> Value {
     let mut command = fixture.run();
     command
+        .env("HOSTNAME", "spoofed-from-env")
         .args(flags)
         .args(["--", "/usr/bin/python3", "-I", "-S", "-c", HANDLED_DENIAL]);
     let output = bounded_output(command);
@@ -285,6 +297,14 @@ fn run_denial(fixture: &Fixture, flags: &[&str]) -> Value {
     assert_eq!(output.stdout, format!("{}\n", libc::EPERM).as_bytes());
     let events = fixture.events();
     launch_evidence(&events);
+    let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    for event in &events {
+        assert_eq!(event["hostname"], hostname.trim_end());
+        assert_eq!(
+            event.get("system").is_some(),
+            event["event"] == "ProbeResult"
+        );
+    }
     let exit = named(&events, "SandboxExited");
     assert_eq!(exit["exit_code"], 0);
     fixture.cleaned();
@@ -358,10 +378,16 @@ fn audit_policy_matrix() {
                 assert_eq!(output.stdout, b"ok");
                 assert!(!fixture.audit.exists());
             }
-            assert_eq!(
-                fixture.root.join("diagnostics.jsonl").exists(),
-                enabled && denied
-            );
+            assert!(!fixture.root.join("diagnostics.jsonl").exists());
+            if enabled {
+                assert_eq!(
+                    fixture
+                        .events()
+                        .iter()
+                        .any(|r| r["event"] == "SyscallDenied"),
+                    denied
+                );
+            }
             assert!(!fixture.root.join("state").exists());
         }
     }
@@ -411,16 +437,16 @@ fn denial_audit_correlates_a_handled_rejection_with_the_job() {
     assert_eq!(stats["written"], 1);
     assert_eq!(stats["unwritten"], 0);
     assert!(stats["error"].is_null());
-    let path = fixture.root.join("diagnostics.jsonl");
+    assert!(!fixture.root.join("diagnostics.jsonl").exists());
     assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        fs::metadata(&fixture.audit).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let records = parse(&fs::read(path).unwrap());
-    let decision = named(&records, "decision");
+    let records = fixture.events();
+    let decision = named(&records, "SyscallDenied");
     assert_eq!(decision["source"], "syscall-denials");
-    assert_eq!(decision["sequence"], 1);
-    for key in ["runtime_pid", "job_id", "policy_hash"] {
+    assert!(decision["sequence"].as_u64().unwrap() < exit["sequence"].as_u64().unwrap());
+    for key in ["hypershell_pid", "job_id", "policy_hash"] {
         assert_eq!(decision[key], exit[key], "{key}");
     }
     let data = &decision["data"];
@@ -465,7 +491,7 @@ with subprocess.Popen(['/bin/sh', '-c', 'read line'], stdin=subprocess.PIPE) as 
         .trim()
         .parse()
         .unwrap();
-    let records = parse(&fs::read(fixture.root.join("diagnostics.jsonl")).unwrap());
+    let records = fixture.events();
     let data = |name: &str| {
         &records
             .iter()
@@ -537,7 +563,7 @@ fn denial_audit_opt_out_keeps_kernel_denial_and_main_audit() {
 }
 
 #[test]
-fn denial_audit_reports_unwritten_events_without_overwriting_existing_file() {
+fn denial_audit_leaves_legacy_file_untouched() {
     let Some(fixture) = Fixture::external("1MiB", true) else {
         return;
     };
@@ -547,9 +573,10 @@ fn denial_audit_reports_unwritten_events_without_overwriting_existing_file() {
     let stats = &exit["audit_detail"]["seccomp_notify"];
     assert_eq!(stats["active"], true, "{stats}");
     assert_eq!(stats["sent"], 1);
-    assert_eq!(stats["written"], 0);
-    assert_eq!(stats["unwritten"], 1);
-    assert!(stats["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert_eq!(stats["written"], 1);
+    assert_eq!(stats["unwritten"], 0);
+    assert!(stats["error"].is_null());
+    named(&fixture.events(), "SyscallDenied");
     assert_eq!(fs::read(path).unwrap(), b"previous run\n");
 }
 
@@ -631,7 +658,7 @@ fn enabled_uses_private_run_dir() {
         .unwrap();
     assert_eq!(runs.len(), 2);
     for run in runs {
-        let path = run.path().join("audit.jsonl");
+        let path = run.path().join("hypershell_log.jsonl");
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -643,7 +670,151 @@ fn enabled_uses_private_run_dir() {
 }
 
 #[test]
-fn group_writable_state_reports_both_fallbacks() {
+#[ignore = "creates 6950 private run directories with audit records"]
+fn many_prior_runs_preserve_short_task_events() {
+    let Some(fixture) = Fixture::external_in("/tmp".into(), "1MiB", false) else {
+        return;
+    };
+    let mut command = fixture.default_log_run();
+    let mut growth = fixture.default_log_run();
+    growth.args([
+        "--",
+        "/usr/bin/python3",
+        "-I",
+        "-S",
+        "-c",
+        "import os\nfor i in range(8):\n try: os.setpgid(0, i)\n except PermissionError: pass",
+    ]);
+    command.args(["--", "/bin/true"]);
+    let root = fixture.root.join("state/hypershell/logs");
+    let seed = command.output().unwrap();
+    code(&seed, 0);
+    let sample = fs::read_dir(&root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("hypershell_log.jsonl");
+    let mut check = fixture.command("check");
+    check
+        .arg("--workspace")
+        .arg(fixture.root.join("work"))
+        .arg("--profile")
+        .arg(&fixture.profile);
+    let verify = |command: &mut Command, is_check: bool, denials: usize| {
+        let child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let prefix = format!("run-{}-", child.id());
+        let result = child.wait_with_output().unwrap();
+        code(&result, 0);
+        assert!(result.stderr.is_empty(), "{result:?}");
+        let run = fs::read_dir(&root)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .unwrap();
+        let bytes = fs::read(run.path().join("hypershell_log.jsonl")).unwrap();
+        let events = parse(&bytes);
+        if is_check {
+            envelope(&events, "policy_check");
+            assert_eq!(events.len(), 2);
+            named(&events, "ProbeResult");
+            named(&events, "PolicyApplied");
+        } else {
+            launch_evidence(&events);
+            assert_eq!(events.len(), 4 + denials);
+            if denials > 0 {
+                assert!(bytes.len() > 16 * 1024);
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e["event"] == "SyscallDenied")
+                        .count(),
+                    denials
+                );
+            }
+            assert_eq!(named(&events, "SandboxExited")["exit_code"], 0);
+        }
+    };
+    // 6144 closed logs exhaust the live 16 KiB estimate, but 14 KiB
+    // apiece occupies only 84 MiB. Use a real JSONL event with padding.
+    let mut record = fs::read(&sample).unwrap();
+    record.truncate(record.iter().position(|&b| b == b'\n').unwrap());
+    assert!(record.len() < 14 * 1024);
+    record.resize(14 * 1024 - 1, b' ');
+    record.push(b'\n');
+    let mut previous = 0;
+    for count in [1500, 4000, 6144, 6950] {
+        for i in previous..count {
+            let dir = root.join(format!("run-19000-{i}"));
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let path = dir.join("hypershell_log.jsonl");
+            fs::write(&path, &record).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        previous = count;
+        if count == 4000 && probe().listener_ok {
+            verify(&mut growth, false, 8);
+        }
+        verify(&mut command, false, 0);
+        verify(&mut check, true, 0);
+        verify(&mut command, false, 0);
+        assert!(sample.exists());
+    }
+}
+
+#[test]
+fn release_audit_locks_before_replaying_captured_output() {
+    let Some(_) = kernel() else { return };
+    let fixture = Fixture::new_in("/tmp".into());
+    let mut child = ManagedChild(
+        fixture
+            .default_log_run()
+            .args([
+                "--",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-c",
+                "print('x'*524288)",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = child.0.stdout.take().unwrap();
+    let mut poll = libc::pollfd {
+        fd: stdout.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll points to one live descriptor owned by stdout.
+    assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+    assert_ne!(poll.revents & libc::POLLIN, 0);
+    let run = fs::read_dir(fixture.root.join("state/hypershell/logs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let file = fs::File::open(run.path().join("hypershell_log.jsonl")).unwrap();
+    // SAFETY: file is live. A slow consumer must not pin the completed log.
+    assert_eq!(
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    assert_eq!(
+        std::io::copy(&mut stdout, &mut std::io::sink()).unwrap(),
+        524289
+    );
+    assert!(child.0.wait().unwrap().success());
+}
+
+#[test]
+fn group_writable_state_reports_unified_fallback() {
     let Some(fixture) = Fixture::external_in("/tmp".into(), "1MiB", true) else {
         return;
     };
@@ -662,23 +833,25 @@ fn group_writable_state_reports_both_fallbacks() {
     assert_eq!(output.stdout, format!("{}\n", libc::EPERM).as_bytes());
     assert!(!state.join("hypershell").exists());
     let text = fs::read_to_string(stderr).unwrap();
-    let (diagnostics, audit): (Vec<_>, Vec<_>) = text
+    let records: Vec<Value> = text
         .lines()
         .filter(|line| line.starts_with('{'))
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .partition(|record| record["source"] == "syscall-denials");
-    launch_evidence(&audit);
-    assert!(diagnostics
-        .iter()
-        .any(|event| event["event"] == "decision" && event["data"]["syscall"] == "setpgid"));
-    for (name, records) in [("audit", audit.len()), ("diagnostics", diagnostics.len())] {
-        let summary = format!("hypershell: {name} fallback records={records} undelivered=0");
-        assert_eq!(
-            text.lines().filter(|line| *line == summary).count(),
-            1,
-            "{text}"
-        );
-    }
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    launch_evidence(&records);
+    assert_eq!(
+        named(&records, "SyscallDenied")["data"]["syscall"],
+        "setpgid"
+    );
+    let summary = format!(
+        "hypershell: audit fallback records={} undelivered=0",
+        records.len()
+    );
+    assert_eq!(
+        text.lines().filter(|line| *line == summary).count(),
+        1,
+        "{text}"
+    );
 }
 
 #[test]
@@ -728,6 +901,38 @@ fn disabled_never_opens_destination() {
     assert_eq!(result.stdout, b"ok");
     assert!(fixture.audit.is_symlink());
     assert!(!fixture.root.join("state").exists());
+}
+
+#[test]
+fn probe_identifies_the_supervisor_without_environment_overrides() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command("check")
+        .env("POD_UID", "fake-uid")
+        .env("POD_NAME", "fake-name")
+        .env("POD_NAMESPACE", "fake-namespace")
+        .env("HOSTNAME", "spoofed-from-env")
+        .args(["--probe-only", "--json", "--audit-log"])
+        .arg(&fixture.audit)
+        .output()
+        .unwrap();
+    code(&output, 0);
+    let events = fixture.events();
+    let row = named(&events, "ProbeResult");
+    let kernel = |file: &str| fs::read_to_string(format!("/proc/sys/kernel/{file}")).unwrap();
+    assert_eq!(row["hostname"], kernel("hostname").trim_end());
+    for key in ["pod_uid", "pod_name", "pod_namespace", "pod_id"] {
+        assert!(row.get(key).is_none());
+    }
+    let system = &row["system"];
+    assert_eq!(system["os"], "linux");
+    assert_eq!(system["kernel_release"], kernel("osrelease").trim_end());
+    assert_eq!(system["architecture"], std::env::consts::ARCH);
+    assert_eq!(system["hypershell_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        system["git_revision"].as_str(),
+        option_env!("HYPERSHELL_GIT_REV")
+    );
 }
 
 #[test]

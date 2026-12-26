@@ -275,7 +275,8 @@ def guard_audit(stderr, runtime_pid):
     mandatory = ("ProbeResult", "PolicyApplied", "SandboxStarted", "SandboxExited")
     allowed = set(mandatory) | {"ResidualRisks"}
     for sequence, row in enumerate(records, 1):
-        require(row.get("schema") == 1 and row.get("runtime_pid") == runtime_pid
+        require(row.get("schema") == 1 and row.get("hypershell_pid") == runtime_pid
+                and row.get("module") == "sandbox" and row.get("type") == "audit"
                 and row.get("sequence") == sequence and row.get("scope") == "run"
                 and row.get("profile") == "python-code" and row.get("event") in allowed,
                 "Guard audit identity/sequence/event mismatch")

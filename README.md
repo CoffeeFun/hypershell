@@ -105,7 +105,7 @@ Linux uses delegated cgroup v2 in the default resource mode. Deployments that en
 
 Optional profile `[exec_rules]` checks submitted command arguments before preparing the task sandbox on all three platforms. Deny rules take precedence; omitted rules retain existing behavior, and the default templates allow unmatched commands. See [command rules](docs/policy.md#命令权限) for configuration, examples and limits.
 
-When the profile sets `audit.enabled = true`, `run` and `check` write `audit.jsonl` in a new directory for each invocation. Use `--audit-log PATH` to choose a different file. On Linux, `run` also attempts to record selected denials in `diagnostics.jsonl` when `audit.record_denied = true`. See [audit logs](docs/audit.md) for default paths and the behavior of `check --probe-only`.
+When the profile sets `audit.enabled = true`, `run` and `check` write `hypershell_log.jsonl` in a new directory for each invocation. Use `--audit-log PATH` to choose a different file. On Linux, `run` also attempts to record selected system call denials in the same file (`category=diagnostic`) when `audit.record_denied = true`. See [audit logs](docs/audit.md) for default paths and the behavior of `check --probe-only`.
 
 Windows defaults to offline execution. Use `windows-network-proxy` for an HTTPS allowlist or `windows-network-host` for unrestricted networking. See [network boundaries](docs/network.md).
 

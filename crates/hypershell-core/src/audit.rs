@@ -5,6 +5,7 @@
 //! The writer adds sequence numbers for ordering, not a tamper-proof hash chain.
 
 mod redact;
+mod system;
 pub use redact::encode_line;
 
 use crate::{
@@ -15,11 +16,142 @@ use crate::{
 use serde::Serialize;
 use std::{
     io::{self, Write},
+    sync::LazyLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 /// A record contains bounded control-plane metadata, never workload output.
 pub const MAX_RECORD_BYTES: usize = 64 * 1024;
+
+/// Origin and meaning are independent. A warning need not be an alert.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Module {
+    Sandbox,
+    Gateway,
+    Credential,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EventType {
+    Audit,
+    Alert,
+}
+
+pub fn timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+static HOSTNAME: LazyLock<Option<&str>> = LazyLock::new(system::hostname);
+
+/// Common JSONL fields. Only the consumer assigns sequence numbers.
+#[derive(Serialize)]
+pub struct Envelope<T> {
+    schema: u8,
+    module: Module,
+    #[serde(rename = "type")]
+    kind: EventType,
+    timestamp_ms: u64,
+    hypershell_pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<&'static str>,
+    #[serde(flatten)]
+    payload: T,
+}
+
+impl<T> Envelope<T> {
+    pub fn new(module: Module, kind: EventType, timestamp_ms: u64, payload: T) -> Self {
+        Self {
+            schema: 1,
+            module,
+            kind,
+            timestamp_ms,
+            hypershell_pid: std::process::id(),
+            hostname: *HOSTNAME,
+            payload,
+        }
+    }
+}
+
+impl<T: Serialize> Envelope<T> {
+    /// Preserve the original event if the optional hostname exceeds the budget.
+    pub fn encode(&mut self, buf: &mut Vec<u8>, redact: bool, limit: usize) -> io::Result<bool> {
+        if encode_line(buf, self, redact, limit)? {
+            return Ok(true);
+        }
+        let Some(hostname) = self.hostname.take() else {
+            return Ok(false);
+        };
+        let result = encode_line(buf, self, redact, limit);
+        self.hostname = Some(hostname);
+        result
+    }
+}
+
+/// A module can supply only the event name, kind and a nested data object.
+pub struct ModuleEvent<'a> {
+    pub kind: EventType,
+    pub event: &'a str,
+    pub data: &'a serde_json::Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitError {
+    Invalid,
+    Full,
+    Closed,
+}
+
+/// A runtime binds the module once. Success means queued, not durable.
+#[derive(Clone)]
+pub struct AuditWriter {
+    module: Module,
+    redact: bool,
+    submit: std::sync::Arc<dyn Fn(Vec<u8>) -> Result<(), SubmitError> + Send + Sync>,
+}
+
+impl AuditWriter {
+    pub fn new(
+        module: Module,
+        redact: bool,
+        submit: impl Fn(Vec<u8>) -> Result<(), SubmitError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            module,
+            redact,
+            submit: std::sync::Arc::new(submit),
+        }
+    }
+
+    pub fn try_record(&self, event: ModuleEvent<'_>) -> Result<(), SubmitError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            event: &'a str,
+            data: &'a serde_json::Value,
+        }
+        let ModuleEvent { kind, event, data } = event;
+        if self.module == Module::Sandbox
+            || event.is_empty()
+            || event.len() > 128
+            || !event
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || !data.is_object()
+        {
+            return Err(SubmitError::Invalid);
+        }
+        let mut record = Envelope::new(self.module, kind, timestamp_ms(), Body { event, data });
+        let mut line = Vec::new();
+        match record.encode(&mut line, self.redact, MAX_RECORD_BYTES - SEQUENCE_SPACE) {
+            Ok(true) => (self.submit)(line),
+            _ => Err(SubmitError::Invalid),
+        }
+    }
+}
 
 /// Identity shared by records from one command or job. Unknown values remain
 /// null, including events emitted before policy selection or job acceptance.
@@ -181,56 +313,84 @@ impl<W: Write> JsonlSink<W> {
     }
 
     fn write_record(&mut self, context: Context<'_>, event: AuditEvent<'_>) -> io::Result<()> {
-        #[derive(Serialize)]
-        struct Record<'a, 'b> {
-            schema: u32,
-            timestamp_ms: u64,
-            runtime_pid: u32,
-            sequence: u64,
-            #[serde(flatten)]
-            context: Context<'a>,
-            #[serde(flatten)]
-            event: AuditEvent<'b>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            enforcement_installed: Option<bool>,
-        }
-
         let next = self
             .next_sequence
             .checked_add(1)
             .ok_or_else(|| io::Error::other("audit sequence exhausted"))?;
-        let timestamp_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_millis()
-            .min(u64::MAX as u128) as u64;
-        let mut record = Record {
-            schema: 1,
-            timestamp_ms,
-            runtime_pid: std::process::id(),
-            sequence: self.next_sequence,
-            context,
-            event,
-            enforcement_installed: matches!(event, AuditEvent::SandboxStarted).then_some(true),
-        };
-        let mut line = Vec::new();
-        let mut encode =
-            |record: &Record<'_, '_>| encode_line(&mut line, record, self.redact, MAX_RECORD_BYTES);
-        let mut fits = encode(&record)?;
-        if !fits && record.context.audit_detail.take().is_some() {
-            fits = encode(&record)?;
-        }
-        if !fits {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "audit record exceeds the 64 KiB metadata budget",
-            ));
-        }
+        let mut line = encode_base(context, event, self.redact, None)?;
+        number_line(&mut line, self.next_sequence, MAX_RECORD_BYTES)?;
         self.writer.write_all(&line)?;
         self.writer.flush()?;
         self.next_sequence = next;
         Ok(())
     }
+}
+
+/// Encode borrowed data before the caller releases it. Defer ordering until
+/// all producers meet in the same queue. Reserve space for a u64 sequence.
+pub fn encode_base(
+    context: Context<'_>,
+    event: AuditEvent<'_>,
+    redact: bool,
+    revision: Option<&str>,
+) -> io::Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Base<'a, 'b> {
+        category: &'static str,
+        #[serde(flatten)]
+        context: Context<'a>,
+        #[serde(flatten)]
+        event: AuditEvent<'b>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        enforcement_installed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        system: Option<serde_json::Value>,
+    }
+    let mut record = Envelope::new(
+        Module::Sandbox,
+        EventType::Audit,
+        timestamp_ms(),
+        Base {
+            category: "base",
+            system: matches!(event, AuditEvent::ProbeResult { .. }).then(|| system::info(revision)),
+            context,
+            event,
+            enforcement_installed: matches!(event, AuditEvent::SandboxStarted).then_some(true),
+        },
+    );
+    let mut line = Vec::new();
+    let limit = MAX_RECORD_BYTES - SEQUENCE_SPACE;
+    if record.encode(&mut line, redact, limit)? {
+        return Ok(line);
+    }
+    if record.payload.system.take().is_some() && record.encode(&mut line, redact, limit)? {
+        return Ok(line);
+    }
+    if record.payload.context.audit_detail.take().is_none()
+        || !record.encode(&mut line, redact, limit)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "audit record exceeds the 64 KiB metadata budget",
+        ));
+    }
+    Ok(line)
+}
+
+pub const SEQUENCE_SPACE: usize = b",\"sequence\":".len() + 20;
+
+/// Only called for JSON objects produced by encode_line. Append the one
+/// numeric field without reparsing a potentially large preparation report.
+pub fn number_line(line: &mut Vec<u8>, sequence: u64, limit: usize) -> io::Result<()> {
+    if !line.ends_with(b"}\n") {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    line.truncate(line.len() - 2);
+    writeln!(line, ",\"sequence\":{sequence}}}")?;
+    if line.len() > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
 }
 
 impl JsonlSink<Vec<u8>> {
@@ -325,6 +485,22 @@ mod tests {
     }
 
     #[test]
+    fn optional_hostname_never_displaces_the_original_record() {
+        for module in [Module::Sandbox, Module::Gateway, Module::Credential] {
+            let mut row = Envelope::new(module, EventType::Audit, 0, AuditEvent::SandboxStarted);
+            row.hostname = None;
+            let mut original = Vec::new();
+            assert!(row.encode(&mut original, true, MAX_RECORD_BYTES).unwrap());
+            row.hostname = Some("worker-0");
+            let mut line = Vec::new();
+            assert!(row.encode(&mut line, true, original.len()).unwrap());
+            assert_eq!(line, original);
+            assert!(row.encode(&mut line, true, MAX_RECORD_BYTES).unwrap());
+            assert_eq!(lines(&line)[0]["hostname"], "worker-0");
+        }
+    }
+
+    #[test]
     fn escaped_strings_are_single_json_lines_with_ordered_envelope() {
         let mut sink = JsonlSink::new(Writer::default());
         let before = SystemTime::now()
@@ -360,7 +536,13 @@ mod tests {
             "quote\" newline\nslash\\ unicode中文"
         );
         assert_eq!(records[0]["schema"], 1);
-        assert_eq!(records[0]["runtime_pid"], std::process::id());
+        for event in &records {
+            assert_eq!(event["hypershell_pid"], std::process::id());
+            assert!(event.get("runtime_pid").is_none());
+            assert_eq!(event["module"], "sandbox");
+            assert_eq!(event["type"], "audit");
+            assert_eq!(event["category"], "base");
+        }
         assert_eq!(records[0]["sequence"], 1);
         assert_eq!(records[1]["sequence"], 2);
         assert!(records[0]["timestamp_ms"].as_u64().unwrap() as u128 >= before);

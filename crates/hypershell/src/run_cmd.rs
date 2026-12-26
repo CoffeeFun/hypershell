@@ -18,12 +18,15 @@ use std::{
 };
 
 use hypershell_core::{
-    audit::{AuditEvent, Context},
+    audit::{AuditEvent, AuditSink, Context},
     backend::{BackendProbe, JobTerminal},
     execution::{ExecutionBackend, ExecutionError, JobHandle, JobSpec, Runtime, TerminationReason},
 };
 
-use crate::{audit::Audit, profile, run_diagnostics};
+use crate::{
+    audit::{Audit, AuditMode},
+    profile, run_diagnostics,
+};
 
 const WAIT_SLICE: Duration = Duration::from_millis(50);
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
@@ -465,7 +468,13 @@ fn run_inner(
             return Ok(exit_status(126));
         }
     };
-    let mut audit = Audit::for_policy(&snapshot, audit_log, options.no_seccomp_notify)?;
+    let audit = Audit::for_policy(
+        &snapshot,
+        audit_log,
+        AuditMode::Run {
+            no_notify: options.no_seccomp_notify,
+        },
+    )?;
     // Compatibility warnings apply to the selected policy even when prepare
     // later refuses an unsupported feature, such as an interactive profile.
     {
@@ -522,7 +531,7 @@ fn run_inner(
         interactive,
         output,
         error_output,
-        &mut audit,
+        audit,
         &observation,
     );
     runtime.shutdown().map_err(io::Error::other)?;
@@ -535,7 +544,7 @@ fn run_job(
     interactive: bool,
     output: &mut InterruptibleWriter,
     error_output: &mut InterruptibleWriter,
-    audit: &mut Audit,
+    mut audit: Audit,
     observation: &BackendProbe,
 ) -> io::Result<ExitCode> {
     let prepared = match runtime.prepare(&job) {
@@ -594,7 +603,7 @@ fn run_job(
         // JobResult.pid alone is insufficient: setup failures also have a PID.
         if !started {
             if let Some(pid) = handle.pid() {
-                audit.enqueue(
+                audit.record(
                     Context::policy("run", &job.snapshot)
                         .with_policy_hash(&policy_hash)
                         .with_job(handle.id(), Some(pid))
@@ -604,7 +613,6 @@ fn run_job(
                 started = true;
             }
         }
-        audit.pump();
         // Pump unconditionally: the pump itself attaches the terminal handle
         // once the worker publishes it (is_live gates nothing here — gating
         // on it would never let the first attach happen).
@@ -649,7 +657,7 @@ fn run_job(
             Ok(result) => {
                 if !started {
                     if let Some(pid) = handle.pid() {
-                        audit.enqueue(
+                        audit.record(
                             Context::policy("run", &job.snapshot)
                                 .with_policy_hash(&policy_hash)
                                 .with_job(handle.id(), Some(pid))

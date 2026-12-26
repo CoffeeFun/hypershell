@@ -1,12 +1,12 @@
 //! Backend observation and policy preparation without launching a workload.
 
 use crate::{
-    audit::Audit,
+    audit::{Audit, AuditMode},
     platform, profile,
     run_cmd::{interrupted_signal, InterruptibleWriter, SignalHandlers},
 };
 use hypershell_core::{
-    audit::{AuditEvent, Context},
+    audit::{AuditEvent, AuditSink, Context},
     execution::ExecutionError,
 };
 use serde_json::{json, Value};
@@ -59,7 +59,7 @@ fn check_inner(
         Err(error) => return crate::profile_cmd::reject(error),
     };
     let (runtime, descriptor, probe) = platform::runtime_for(&snapshot)?;
-    let mut audit = Audit::for_policy(&snapshot, audit_log, true)?;
+    let mut audit = Audit::for_policy(&snapshot, audit_log, AuditMode::Check)?;
     let (hash, preparation, error, status) = match runtime.inspect_policy(Arc::clone(&snapshot)) {
         Ok(diagnostics) => {
             let hash = diagnostics.policy_hash;

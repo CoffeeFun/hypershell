@@ -56,7 +56,7 @@ Linux profile 必须显式填写 `[audit]` 的六个布尔字段（`true` 或 `f
 | `audit.record_network_events` | 当前不单独控制 CLI 的网络事件 |
 | `audit.redact_secrets` | 控制主日志、拒绝明细及降级输出中带有凭据标记的值是否替换为 `***` |
 
-Linux `run` 在 `enabled` 和 `record_denied` 均为 `true` 时，默认尝试启用 Seccomp Notify，首次收到[指定系统调用的拒绝明细](audit.md#linux-运行时拒绝审计)后在主日志同目录创建 `diagnostics.jsonl`。
+Linux `run` 在 `enabled` 和 `record_denied` 均为 `true` 时，默认尝试启用 Seccomp Notify，将[指定系统调用的拒绝明细](audit.md#linux-运行时拒绝审计)与基础事件写入同一文件（默认 `hypershell_log.jsonl`）。两类记录[一起轮转和清理](audit.md#轮转与对账)。
 
 > **任务中断风险**
 >

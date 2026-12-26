@@ -1,6 +1,9 @@
 //! Windows foreground execution through the shared runtime.
 
-use crate::{audit::Audit, platform, profile, run_diagnostics};
+use crate::{
+    audit::{Audit, AuditMode},
+    platform, profile, run_diagnostics,
+};
 use hypershell_core::execution::{ExecutionBackend, ExecutionError, JobSpec, TerminationReason};
 use std::{
     ffi::{OsStr, OsString},
@@ -228,7 +231,8 @@ pub fn run(
         job.stdin = Some(bytes);
     }
     let mut signals = SignalHandlers::install()?;
-    let mut audit = Audit::for_policy(&job.snapshot, audit_log, true)?;
+    let mut audit =
+        Audit::for_policy(&job.snapshot, audit_log, AuditMode::Run { no_notify: true })?;
     let (runtime, _, probe) = platform::runtime_for(&job.snapshot)?;
     let result = (|| {
         let prepared = match runtime.prepare(&job) {

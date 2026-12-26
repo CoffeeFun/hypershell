@@ -389,7 +389,7 @@ fn audit_policy_controls_default_and_explicit_destinations() {
     let output = check().output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let run = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
-    let data = fs::read_to_string(run.join("audit.jsonl")).unwrap();
+    let data = fs::read_to_string(run.join("hypershell_log.jsonl")).unwrap();
     assert!(data.contains("PolicyApplied"));
     assert!(!run.join("diagnostics.jsonl").exists());
     let explicit = fixture.0.join("explicit.jsonl");

@@ -398,6 +398,16 @@ impl<'a> Groups<'a> {
     }
 }
 impl DenialEvent {
+    /// Summary status is independent of the count (one repeat is enough).
+    pub fn event_name(&self) -> &'static str {
+        match self.reply_status {
+            ReplyStatus::Cancelled => "SyscallCancelled",
+            ReplyStatus::Failed => "SyscallReplyFailed",
+            ReplyStatus::Sent if self.summary || self.overflow.is_some() => "SyscallDeniedSummary",
+            ReplyStatus::Sent => "SyscallDenied",
+        }
+    }
+
     fn sent(decision: Decision, count: u64, summary: bool) -> Self {
         Self {
             decision: Some(decision),
@@ -572,6 +582,29 @@ mod tests {
     }
 
     #[test]
+    fn event_names_follow_reply_and_summary_not_count() {
+        let mut event = DenialEvent::sent(
+            Decision::Untracked {
+                tid: 3,
+                syscall: "kill",
+            },
+            1,
+            false,
+        );
+        assert_eq!(event.event_name(), "SyscallDenied");
+        event.summary = true;
+        assert_eq!(event.event_name(), "SyscallDeniedSummary");
+        event.summary = false;
+        event.overflow = Some(1);
+        assert_eq!(event.event_name(), "SyscallDeniedSummary");
+        event.overflow = None;
+        event.reply_status = ReplyStatus::Failed;
+        assert_eq!(event.event_name(), "SyscallReplyFailed");
+        event.reply_status = ReplyStatus::Cancelled;
+        assert_eq!(event.event_name(), "SyscallCancelled");
+    }
+
+    #[test]
     fn target_ids_respect_syscall_selectors() {
         for (name, a, b, expected) in [
             ("setsid", 7, 0, Some(0)),
@@ -614,6 +647,28 @@ mod tests {
         assert_eq!(rows[2]["process_name"], "python3");
         assert_eq!(rows[2]["summary"], true);
         assert_eq!(rows[2]["count"], 1);
+    }
+
+    #[test]
+    fn only_repetitions_are_aggregated_at_shutdown() {
+        for n in [1, 2, 100] {
+            let sink = Sink::default();
+            let mut groups = Groups::new(&sink, "test");
+            for _ in 0..n {
+                let key = Key::new(std::process::id(), "setsid", [0; 6]);
+                let first = groups.first(&key, "fixed_deny");
+                groups.record(key, first, ReplyStatus::Sent, None);
+            }
+            assert_eq!(sink.0.lock().unwrap().len(), 1);
+            drop(groups);
+            let events = sink.0.lock().unwrap();
+            assert_eq!(events[0]["count"], 1);
+            assert_eq!(events.len(), n.min(2));
+            if n > 1 {
+                assert_eq!(events[1]["summary"], true);
+                assert_eq!(events[1]["count"], n - 1);
+            }
+        }
     }
 
     #[test]

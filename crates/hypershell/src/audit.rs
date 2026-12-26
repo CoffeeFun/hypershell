@@ -1,26 +1,30 @@
-//! CLI transport for the shared JSONL format. Only the main thread writes.
+//! CLI transport for the shared JSONL format.
 
 #[cfg(target_os = "linux")]
 mod denials;
 #[cfg(target_os = "linux")]
 mod rotation;
 mod storage;
+mod writer;
+use hypershell_core::{
+    audit::{
+        encode_base, AuditEvent, AuditSink, AuditWriter, Context, Module, Resource, SubmitError,
+        MAX_RECORD_BYTES,
+    },
+    backend::{BackendProbe, PreparationReport},
+    execution::{ExecutionError, JobId, JobResult, OutputUsage, TerminationReason},
+    policy::{ExpansionEntry, PolicySnapshot},
+};
 use serde_json::{json, Value};
 use std::{
     fs::File,
     io::{self, Write},
     path::Path,
+    sync::Arc,
 };
 use storage::{Destination, Fallback};
+use writer::{Output, Session};
 
-use hypershell_core::{
-    audit::{AuditEvent, AuditSink, Context, JsonlSink, Resource},
-    backend::{BackendProbe, PreparationReport},
-    execution::{ExecutionError, JobId, JobResult, OutputUsage, TerminationReason},
-    policy::{ExpansionEntry, PolicySnapshot},
-};
-
-/// A prepared plan: its report, policy hash, job id and the additions it kept.
 pub(crate) type Prepared<'a> = (
     &'a PreparationReport,
     &'a str,
@@ -28,186 +32,128 @@ pub(crate) type Prepared<'a> = (
     Option<&'a [ExpansionEntry]>,
 );
 
-pub(crate) struct Audit {
-    // One serialized record at a time. Started is drained without blocking the
-    // job's control loop; no borrowed policy/result survives in this queue.
-    encoder: JsonlSink<Vec<u8>>,
-    file: Option<File>,
-    offset: usize,
-    retry_len: Option<u64>,
-    destination: Option<Destination>,
-    fallback: Fallback,
-    enabled: bool,
-    #[cfg(target_os = "linux")]
-    denials: Option<denials::Session>,
+pub(crate) enum AuditMode {
+    Check,
+    Run { no_notify: bool },
 }
 
-impl Audit {
-    pub(crate) fn probe(path: Option<&Path>) -> io::Result<Self> {
-        Self::open(path.map(Destination::explicit).map(Ok), true)
-    }
+enum Transport {
+    Disabled,
+    Direct(Box<Output>),
+    Queued(Session),
+}
 
-    pub(crate) fn for_policy(
-        snapshot: &PolicySnapshot,
-        path: Option<&Path>,
-        no_notify: bool,
-    ) -> io::Result<Self> {
-        let policy = &snapshot.declaration().audit;
-        let destination = policy.enabled.then(|| match path {
-            Some(path) => Ok(Destination::explicit(path)),
-            None => Destination::for_run(snapshot),
-        });
-        let audit = Self::open(destination, policy.redact_secrets)?;
-        #[cfg(target_os = "linux")]
-        let audit = Self {
-            denials: policy
-                .enabled
-                .then(|| denials::Session::new(policy, no_notify)),
-            ..audit
-        };
-        #[cfg(not(target_os = "linux"))]
-        let _ = no_notify;
-        Ok(audit)
-    }
+pub(crate) struct Audit {
+    transport: Transport,
+    redact: bool,
+    explicit: bool,
+}
 
-    fn open(target: Option<io::Result<Destination>>, redact: bool) -> io::Result<Self> {
-        let mut audit = Self {
-            enabled: target.is_some(),
-            file: None,
-            destination: None,
-            encoder: JsonlSink::new(Vec::new()).with_redaction(redact),
-            offset: 0,
-            retry_len: None,
-            fallback: Fallback::new("audit"),
-            #[cfg(target_os = "linux")]
-            denials: None,
-        };
-        if let Some(target) = target {
-            match target {
-                Err(err) => audit.fallback.fail(&err, true),
-                Ok(dest) => {
-                    match dest.open() {
-                        Ok(file) => audit.file = Some(file),
-                        Err(e) if !dest.managed && storage::invalid_target(&e) => return Err(e),
-                        Err(e) => audit.fallback.fail(&e, false),
-                    }
-                    audit.destination = Some(dest);
-                }
-            }
-        }
-        Ok(audit)
-    }
-
-    pub(crate) fn record(&mut self, context: Context<'_>, event: AuditEvent<'_>) -> io::Result<()> {
-        self.drain(true);
-        self.enqueue(context, event)?;
-        self.drain(true);
-        Ok(())
-    }
-
-    pub(crate) fn enqueue(
-        &mut self,
-        context: Context<'_>,
-        event: AuditEvent<'_>,
-    ) -> io::Result<()> {
-        if !self.enabled {
+impl AuditSink for Audit {
+    fn record(&mut self, context: Context<'_>, event: AuditEvent<'_>) -> io::Result<()> {
+        if matches!(self.transport, Transport::Disabled) {
             return Ok(());
         }
-        if !self.encoder.writer_mut().is_empty() {
-            return Err(io::Error::other(
-                "audit sink failed or has a pending record",
-            ));
-        }
         #[cfg(target_os = "linux")]
-        let detail = self
-            .denials
-            .as_ref()
-            .filter(|_| matches!(event, AuditEvent::SandboxStarted))
-            .map(|session| json!({"seccomp_notify":session.status()}));
+        let detail = match &self.transport {
+            Transport::Queued(session) if matches!(event, AuditEvent::SandboxStarted) => {
+                Some(json!({"seccomp_notify":session.status()}))
+            }
+            _ => None,
+        };
         #[cfg(target_os = "linux")]
         let context = if detail.is_some() {
             context.with_audit_detail(detail.as_ref())
         } else {
             context
         };
-        if self.destination.as_ref().is_some_and(|d| !d.managed) {
-            return self.encoder.record(context, event);
-        }
-        if !self.encoder.encode_optional(context, event)? {
-            storage::warn_oversized();
+        let line = match encode_base(
+            context,
+            event,
+            self.redact,
+            option_env!("HYPERSHELL_GIT_REV"),
+        ) {
+            Ok(line) => line,
+            Err(e) if !self.explicit && e.kind() == io::ErrorKind::InvalidData => {
+                storage::warn_oversized();
+                // Preserve the gap left by an oversized automatic record.
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
+        match &mut self.transport {
+            Transport::Disabled => unreachable!(),
+            Transport::Direct(output) => output.write(line, None),
+            Transport::Queued(session) => session.base(line),
         }
         Ok(())
     }
+}
 
-    /// Started is pumped once per iteration so signal handling can continue.
-    #[cfg(unix)]
-    pub(crate) fn pump(&mut self) {
-        self.drain(false);
+impl Audit {
+    pub(crate) fn probe(path: Option<&Path>) -> io::Result<Self> {
+        Self::open(
+            path.map(Destination::explicit).map(Ok),
+            true,
+            AuditMode::Check,
+            false,
+        )
     }
 
-    fn write_pending(&mut self, finish: bool) -> io::Result<bool> {
-        let dest = self.destination.as_ref().expect("retryable audit path");
-        if self.file.is_none() {
-            self.file = Some(dest.open()?);
-        }
-        let file = self.file.as_mut().unwrap();
-        if let Some(size) = self.retry_len {
-            storage::check_retry(file, dest, size)?;
-        }
-        let line = self.encoder.writer_mut();
-        while self.offset < line.len() {
-            match file.write(&line[self.offset..]) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => self.offset += n,
-                Err(e)
-                    if !finish
-                        && matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) =>
-                {
-                    return Ok(false)
-                }
-                Err(e) => return Err(e),
-            }
-            if !finish && self.offset < line.len() {
-                return Ok(false);
-            }
-        }
-        file.flush()?;
-        self.retry_len = None;
-        Ok(true)
+    pub(crate) fn for_policy(
+        snapshot: &PolicySnapshot,
+        path: Option<&Path>,
+        mode: AuditMode,
+    ) -> io::Result<Self> {
+        let policy = &snapshot.declaration().audit;
+        let destination = policy.enabled.then(|| match path {
+            Some(path) => Ok(Destination::explicit(path)),
+            None => Destination::for_run(snapshot),
+        });
+        Self::open(
+            destination,
+            policy.redact_secrets,
+            mode,
+            policy.should_record_denied(),
+        )
     }
 
-    fn drain(&mut self, finish: bool) {
-        if self.encoder.writer_mut().is_empty() {
-            return;
-        }
-        if self.fallback.ready() {
-            match self.write_pending(finish) {
-                Ok(false) => return,
-                Ok(true) => self.fallback.recovered(),
-                Err(e) => {
-                    if self.retry_len.is_none() {
-                        self.retry_len = self
-                            .file
-                            .as_ref()
-                            .and_then(|f| f.metadata().ok())
-                            .map(|m| m.len());
+    fn open(
+        target: Option<io::Result<Destination>>,
+        redact: bool,
+        mode: AuditMode,
+        record_denied: bool,
+    ) -> io::Result<Self> {
+        let explicit = matches!(&target, Some(Ok(d)) if !d.managed);
+        let transport = match target {
+            None => Transport::Disabled,
+            Some(target) => {
+                let output = Output::open(target)?;
+                match mode {
+                    AuditMode::Check => Transport::Direct(Box::new(output)),
+                    AuditMode::Run { no_notify } => {
+                        Transport::Queued(Session::start(output, redact, no_notify, record_denied))
                     }
-                    let uncertain =
-                        self.offset != 0 || (self.file.is_some() && self.retry_len.is_none());
-                    self.fallback
-                        .fail(&e, uncertain || storage::invalid_target(&e));
                 }
             }
-        }
-        let line = self.encoder.writer_mut();
-        if self.fallback.retrying() {
-            self.fallback.emit(line);
-        }
-        self.offset = 0;
-        line.clear();
+        };
+        Ok(Self {
+            transport,
+            redact,
+            explicit,
+        })
+    }
+
+    // Bound by the CLI when wiring a module into this run.
+    #[allow(dead_code)]
+    pub(crate) fn writer_for(&self, module: Module) -> AuditWriter {
+        let queue = match &self.transport {
+            Transport::Queued(session) => Some(session.queue.clone()),
+            _ => None,
+        };
+        AuditWriter::new(module, self.redact, move |line| {
+            queue.as_ref().ok_or(SubmitError::Closed)?.module(line)
+        })
     }
 
     pub(crate) fn policy(
@@ -218,15 +164,15 @@ impl Audit {
         prepared: Option<Prepared<'_>>,
         error: Option<&ExecutionError>,
     ) -> io::Result<()> {
-        if !self.enabled {
+        if matches!(self.transport, Transport::Disabled) {
             return Ok(());
         }
         let mut context = Context::policy(scope, snapshot);
         if let Some((_, hash, id, _)) = prepared {
             context = context.with_policy_hash(hash).with_job(id, None);
             #[cfg(target_os = "linux")]
-            if let Some(session) = &mut self.denials {
-                session.start(id, hash, self.destination.as_ref());
+            if let Transport::Queued(session) = &self.transport {
+                session.set_job(id, hash);
             }
         }
         self.record(context, AuditEvent::ProbeResult { probe })?;
@@ -266,12 +212,12 @@ impl Audit {
     }
 
     pub(crate) fn exited(
-        &mut self,
+        mut self,
         snapshot: &PolicySnapshot,
         result: &JobResult,
         timeout: Option<std::time::Duration>,
     ) -> io::Result<()> {
-        if !self.enabled {
+        if matches!(self.transport, Transport::Disabled) {
             return Ok(());
         }
         let context = || {
@@ -311,9 +257,12 @@ impl Audit {
         if let Some(stats) = &result.cgroup_stats {
             detail["cgroup_stats"] = stats.clone();
         }
-        #[cfg(target_os = "linux")]
-        if let Some(session) = &mut self.denials {
-            detail["seccomp_notify"] = session.finish();
+        if let Transport::Queued(session) = &mut self.transport {
+            session.drain();
+            #[cfg(target_os = "linux")]
+            {
+                detail["seccomp_notify"] = session.status();
+            }
         }
         self.record(
             context().with_audit_detail(Some(&detail)),

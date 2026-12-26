@@ -12,14 +12,14 @@ hypershell check --probe-only --json --audit-log /trusted/logs/probe.jsonl
 hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/true
 ```
 
-加载 profile 后，`run` 和 `check` 按下表决定输出。升级前不传路径就没有文件。升级后省略路径也可能落盘，Linux `run` 还可能启用 Seccomp Notify。旧脚本若依赖指定路径强制记录，须确认 `audit.enabled=true`。
+加载 profile 后，`run` 和 `check` 按下表决定输出。基础事件和拒绝明细共用一个活动文件。下表的主日志指 `category=base` 记录。
 
 | 启动条件 | 主日志 | 入口拒绝的结构化详情 | Linux `run` 拒绝明细 |
 |---|---|---|---|
 | `enabled=false`，包括指定路径 | 无 | 无 | 无 |
 | `enabled=true, record_denied=false` | 有 | 无 | 无 |
 | 两项开启且指定 `--no-seccomp-notify` | 有 | 有 | 无 |
-| 两项开启 | 有 | 有 | 默认尝试启用，首条命中后创建 |
+| 两项开启 | 有 | 有 | 默认尝试启用，命中后写入同一文件 |
 
 `check` 不启动监听器。`check --probe-only` 不读 profile，仅在指定日志路径时输出探测事件。profile 加载失败时不预建文件。六个开关的适用范围见[审计配置](policy.md#审计配置)。
 
@@ -27,7 +27,7 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 
 ### 默认目录
 
-每次调用在下列目录下独立新建 `run-<进程号>-<时间戳>/audit.jsonl`。Linux 拒绝明细使用同目录的 `diagnostics.jsonl`。Unix 新目录权限为 0700，文件为 0600，umask 可进一步收紧。
+每次调用在下列目录下独立新建 `run-<进程号>-<时间戳>/hypershell_log.jsonl`。Unix 新目录权限为 0700，文件为 0600，umask 可进一步收紧。
 
 | 运行环境 | 目录 |
 |---|---|
@@ -40,29 +40,50 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 
 ### 显式路径
 
-`--audit-log PATH` 选择主文件。请提前创建受信任、载荷不可写的父目录。参数须在 `--` 前，缺值、空值、重复使用均返回 2。Windows 每次创建新文件，路径须尚未存在。Unix 将记录追加到文件末尾，使用 0600 创建新文件（umask 可进一步收紧），并保留已有文件的权限。Unix 使用 CLOEXEC、NONBLOCK、NOFOLLOW、NOCTTY，fstat 确认常规文件，内部 FD 至少为 3。拒绝末组件 symlink、FIFO、socket、设备、目录，以及与 stdout/stderr 同 inode 的目标。NOFOLLOW 只检查路径末组件。单个调用内记录保持顺序。并发命令应各用独立日志，因为 CLI 没有跨进程记录锁。追加前，调用者负责确保已有内容为以 LF 结尾的有效 JSONL。
+`--audit-log PATH` 指定完整文件路径。请提前创建受信任、载荷不可写的父目录。参数须在 `--` 前，缺值、空值、重复使用均返回 2。Windows 每次创建新文件，路径须尚未存在。Unix 将记录追加到文件末尾，使用 0600 创建新文件（umask 可进一步收紧），并保留已有文件的权限。Unix 使用 CLOEXEC、NONBLOCK、NOFOLLOW、NOCTTY，fstat 确认常规文件，内部 FD 至少为 3。拒绝末组件 symlink、FIFO、socket、设备、目录，以及与 stdout/stderr 同 inode 的目标。NOFOLLOW 只检查路径末组件。单个调用内记录保持顺序。并发命令应各用独立日志，因为 CLI 没有跨进程记录锁。追加前，调用者负责确保已有内容为以 LF 结尾的有效 JSONL。
 
 ## 信封
 
-每行一个 JSON 对象，以 LF 结尾，`schema=1`。元数据先序列化为至多 64 KiB 的有界帧，再写入目的地；JSON 转义保证字段中的换行不能注入新记录。
+每行一个 JSON 对象，以 LF 结尾。基础事件最多 64 KiB，拒绝明细最多 4 KiB，均含换行。字段中的换行按 JSON 规则转义。
 
-| 字段 | 含义 |
+| 公共字段 | 含义 |
 |---|---|
-| `timestamp_ms` | 编码记录时的 Unix 毫秒时间，表示观察/记录时间；不是内核事件发生时间 |
-| `runtime_pid` | 产生该记录的 CLI/嵌入宿主 PID |
-| `sequence` | 当前 sink 从 1 开始的连续序号；追加的新调用重新从 1 开始，不是全文件全局 ID |
+| `schema` | 固定为 `1`。升级读取器时请同时核对 `module` 和事件名 |
+| `module` | 来源模块。沙箱用 `sandbox`，公共接口支持 `gateway` 和 `credential` |
+| `type` | 日志性质。沙箱全部使用 `audit`，未产生 `alert` |
+| `timestamp_ms` | 提交事件时的 Unix 毫秒时间，汇总为生成汇总的时间 |
+| `hypershell_pid` | HyperShell 在自身 PID 命名空间内看到的进程号，跨 Pod 可能相同 |
+| `hostname` | HyperShell 进程所在环境的主机名，三个模块共用。用于关联查询，不能据此认定 Pod UID 或用户身份 |
+| `sequence` | 同一次运行从 1 开始，按写端处理顺序递增，轮转续号。另一次调用追加到同一文件时重新从 1 开始 |
+| `event` | 具体事件名 |
+
+| 沙箱字段 | 含义 |
+|---|---|
+| `category` | `base` 为基础事件，`diagnostic` 为系统调用拒绝明细 |
 | `scope` | CLI 使用 `run`、`policy_check`、`probe_only` |
 | `profile`、`generation`、`document_hash`、`policy_hash` | 策略来源、注册编号、声明摘要与有效策略摘要。按阶段填充，未取得的值为 null |
 | `job_id`、`pid` | 已知任务/子进程身份；未知时为 null |
-| `event` | 下表事件名，保持 PascalCase |
 
-不采集 argv/env/stdin 或捕获输出。记录可能包含策略/能力、cgroup 路径和准备/运行错误的诊断元数据；这不是匿名化日志。资源记录不包含载荷原始输出。PID 可复用、时钟可调整，排序应使用同一调用中的 sequence，不能把这些字段当作防伪凭证。
+公共写入入口首次使用时从系统读取并缓存主机名。Unix 使用 `uname` 的 `nodename`，Windows 使用系统 DNS 主机名。载荷的私有主机名和环境变量不参与取值。无需访问 Kubernetes API、读取服务账号文件或增加权限。
+
+仅沙箱 `base` 类的 `ProbeResult` 附带 `system`。同一启动中的其他事件通过 `hostname`、`hypershell_pid` 和时间范围关联。
+
+| `system` 字段 | 含义及来源 |
+|---|---|
+| `os`、`architecture` | 操作系统和架构，如 `linux`、`x86_64`。Unix 优先取 `uname` 的架构，否则用构建目标 |
+| `distribution`、`distribution_version` | Linux 读取当前环境 `/etc/os-release` 的 `NAME`、`VERSION_ID`，打开失败时尝试 `/usr/lib/os-release`。容器中表示镜像的发行版 |
+| `kernel_release` | Unix 下 `uname` 返回的运行内核版本。不同容器可共享同一内核 |
+| `hypershell_version`、`git_revision` | HyperShell 包版本及 CLI 构建时记录的 Git 版本。工作区有改动时后者带 `-dirty` |
+
+系统信息仅供排查。读取失败时省略对应字段，缺少 Git 信息时省略 `git_revision`。不记录完整的系统文件或环境变量。
+
+不采集载荷的 argv/env/stdin 或捕获输出。记录可能包含策略、能力、cgroup 路径和准备或运行错误的诊断元数据，需按非匿名日志管理。资源记录不包含载荷原始输出。PID 可复用、时钟可调整，排序应使用同一调用中的 sequence，不能把这些字段当作防伪凭证。
 
 ## 事件事实
 
 | 事件 | 主要字段与触发条件 |
 |---|---|
-| `ProbeResult` | `probe` 为本次实际探测报告；不等于已安装隔离 |
+| `ProbeResult` | `probe` 为本次实际探测报告，`system` 为运行环境信息。此时尚不能确认隔离已安装 |
 | `PolicyApplied` | `preparation`、`limits`、编译/安装/执行布尔和可选 `error`。记录准备判定，包括拒绝 |
 | `ExpansionApplied` | `entries`：Job 的 `add_read_only`/`add_read_write` 实际追加、且后端准备后仍保留的授权（`mode`、`path`），后端移除的授权（例如被 `windows.mxc` glob 拒绝规则覆盖）不计入。批准由调用方 Agent 负责，这里只记录路径。仅在准备成功且仍有追加授权时于 PolicyApplied 之前记录 |
 | `SandboxStarted` | 只有 exec 握手确认后的 started PID 才可产生；`enforcement_installed=true` |
@@ -71,7 +92,7 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 
 `check` 真实准备并 discard 资源后记录策略结果，`policy_compiled=true`、`execution_policy_compiled` 如实表示是否编译成功；`enforcement_installed=false`、`workload_executed=false`，不会记录 Started/Exited。清理失败也如实保留已完成编译、报告 FailClosed。`--probe-only` 只记录 ProbeResult，不伪造不存在的策略。无效 TOML、策略加载失败或无法获得探测报告时没有足够事实，不保证 PolicyApplied。
 
-启用审计时，`run` 在准备完成或拒绝后写 ProbeResult/PolicyApplied，准备成功后执行任务。Unix CLI 在观察到 exec 确认时将 Started 排队，主循环每次尝试有界非阻塞写入，信号转发、PTY 和 Runtime 等待可以继续。短命令也会补齐已确认的 Started。终态先排空待发 Started，再写资源事件、Exited，最后回放捕获输出。Exited 的 exit_code 为载荷或 Runtime 的结果。CLI 因 SIGINT/SIGTERM 返回 130/143 时，日志保留载荷本身的退出原因。
+启用审计时，`run` 在准备完成或拒绝后提交 ProbeResult 和 PolicyApplied。准备成功后执行任务。确认 exec 成功后提交 SandboxStarted，短命令也会补齐已确认的启动事件。独立写线程处理文件写入，业务主循环继续转发信号、处理 PTY 和等待执行结果。任务结束时先提交适用的资源事件，停止接收新事件，限时排空队列后提交 SandboxExited。回放捕获输出前结束审计收尾，避免慢速输出延长正常写入时的额度锁持有时间。Exited 的 exit_code 为载荷或 Runtime 的结果。CLI 因 SIGINT/SIGTERM 返回 130/143 时，日志保留载荷本身的退出原因。
 
 ### 资源单位
 
@@ -88,15 +109,15 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 
 ## 失败和完整性边界
 
-- 主日志和明细独立降级。普通创建、写入或刷新失败时，首次告警并尝试把当前整行及后续事件写到 stderr。任务继续，业务输出和退出码沿用原逻辑。显式非法目标仍会拒绝启动，业务 I/O 错误、策略拒绝和监听器故障保持原处理。
+- 基础事件和明细共用写端。普通创建、写入或刷新失败时，首次告警并尝试把当前整行及后续事件写到 stderr。任务继续，业务输出和退出码沿用原逻辑。显式非法目标仍会拒绝启动，业务 I/O 错误、策略拒绝和监听器故障保持原处理。
 - 临时故障至少间隔 1 秒，有新事件才重试。恢复后提示一次，沿用原序号，不回放旧记录。半行、刷新结果不明或目标身份变化时停止使用该文件。本次调用无法确定安全默认路径时不再选址。
 - stderr 可能混有载荷错误输出。阻塞、不可用或与 stdout 共用目标时可能丢失降级记录，Windows 不向管道执行阻塞式降级。退出码为 0 不能证明审计完整。取消仍按 SIGINT/SIGTERM 返回 130/143。
-- 发生降级时，主日志和拒绝明细分别尝试向 stderr 输出 `audit fallback` 和 `diagnostics fallback` 汇总。`records` 为尝试转写的行数，`undelivered` 为其中未成功交付的行数。一行可汇总多次拒绝，核对拒绝次数请按 `data.count` 求和。
-- 按编码后的字节数限制单行大小，包含末尾换行。主日志超过 64 KiB 时先省略附加详情。仍超限时，自动选址会告警并跳过该条，序号留下缺口，显式路径保留编码失败处理。
+- 发生降级时，退出时尝试向 stderr 输出统一的 `audit fallback` 汇总。`records` 为尝试转写的行数，`undelivered` 为其中未成功交付的行数。一行可汇总多次拒绝，核对拒绝次数请按 `data.count` 求和。
+- 单行大小包含末尾换行。超限时先尝试省略该行的 `hostname`。探测事件仍过大时去掉 `system`，优先保留原事件。基础事件仍超过 64 KiB 时再省略附加详情。仍超限时，自动选址会告警并跳过该条，序号留下缺口，显式路径保留编码失败处理。
 
 `redact_secrets=true` 时，主日志、明细和降级副本共用编码规则。文本值出现 `password=`、`passwd=`、`token=`、`Cookie:`、`Authorization:` 等标记时，将该值中标记后的内容替换为 `***`，不区分大小写。无标记的字符串可能无法识别。关闭脱敏不增加采集内容。业务自己的 stdout、stderr 和检查报告不经过审计脱敏。
 
-core sink 发生一次失败后即毒化，禁止后续记录接在损坏行后。CLI 目的地硬失败同样停止复用；错误后可能保留不完整末行，或缺少 Started/Exited，消费者须检测。flush 不等于 fsync，没有哈希链、签名、跨进程写锁或崩溃持久性保证。应使用载荷不可写的存储；已有同 uid/host 元数据残留不会因日志而消除。不提供 supervisor 的 SyscallDenied、broker 的 NestedBrokerRequest 或 Landlock ABI7 audit 扩展。
+core sink 发生一次失败后即毒化，禁止后续记录接在损坏行后。CLI 目的地硬失败同样停止复用；错误后可能保留不完整末行，或缺少 Started/Exited，消费者须检测。flush 不等于 fsync，没有哈希链、签名、跨进程写锁或崩溃持久性保证。应使用载荷不可写的存储；已有同 uid/host 元数据残留不会因日志而消除。本次不扩展 broker 或 Landlock 审计。
 
 ## Linux 运行时拒绝审计
 
@@ -123,7 +144,16 @@ Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默�
 | 调度与限制 | sched_setparam、sched_setscheduler、sched_setaffinity、sched_setattr、prlimit64、setpriority、ioprio_set |
 | 套接字 | socket、socketpair |
 
-每次启动使用独立、受信且载荷不可写的日志目录。写入线程收到首条明细时，才在主日志旁以 0600 新建 `diagnostics.jsonl`。没有明细时不创建空文件，已有同名文件不追加也不覆盖。通过 `runtime_pid`、`job_id`、`policy_hash` 关联两路，序号分别计算。`decision` 的 `data` 记录 TID、可取得的 PID 和进程名、入口、系统调用、规则类别、目标参数和应答结果。进程名可能缺失或被进程自行更改。仅 `reply_status=sent` 表示内核接受了拒绝应答，不能由此推断程序如何处理该错误。
+四类 `diagnostic` 事件取代原顶层 `event=decision`。基础事件中的 `PolicyApplied.audit_detail.decision` 保留原义。
+
+| 事件 | 含义 | 计入成功拒绝次数 |
+|---|---|---|
+| `SyscallDenied` | 内核接受了本次拒绝应答 | `data.count` |
+| `SyscallDeniedSummary` | 重复或分组溢出汇总，即使仅重复一次也生成汇总 | `data.count`，不再加 `overflow` |
+| `SyscallReplyFailed` | 拒绝应答失败，无法据此确认操作结果 | 0 |
+| `SyscallCancelled` | 通知请求已失效 | 0 |
+
+`data` 记录 TID、可取得的 PID 和进程名、入口、系统调用、规则类别、目标参数和应答结果。进程名可能缺失或被进程自行更改。仅 `reply_status=sent` 表示内核接受了拒绝应答，不能由此推断程序如何处理该错误。
 
 `process_name` 是发起方名称，`target_process_name` 是可选的目标程序名。例如 Python 对 Bash 子进程调用 `setpgid` 被拒时，前者可为 `python3`，后者为 `bash`，`target.pid` 仍保留调用方传入的值。
 
@@ -131,22 +161,61 @@ Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默�
 - 指定正 PID 或 TID 时，监听线程在应答前从调用方的进程视图读取目标可执行文件名，以区分同一 PID 在 `exec` 前后的程序。即使重复记录被归并，每次这类拒绝仍会多一次 `readlink`。名称仅用于诊断，不参与策略判断。
 - 目标是进程组、用户、文件描述符或套接字时，省略该字段。读取失败时也省略，不用外层同号 PID 代替。
 
-首次命中立即入队。每 5 秒按线程、可取得的发起方和目标程序名、调用和目标归并，重复项的 `count` 只含新增次数。每个窗口保留 256 组，额外目标只计入 `overflow`，它已包含在 `sent` 和相应的 `count` 中。每次应答后立即计数，即使汇总尚未写入。退出时核对 `sent`、`written`、`unwritten`，另查 `cancelled`、`failed` 和 `error`。队列上限 512 条，明细单行最多 4 KiB。磁盘写入、轮转和脱敏均在写线程完成。汇总可减少写入量，每次拒绝仍需应答。
+首次命中立即入队。每 5 秒按线程、可取得的发起方和目标程序名、调用和目标归并，重复项的 `count` 只含新增次数。每个窗口保留 256 组，额外目标只计入 `overflow`，它已包含在 `sent` 和相应的 `count` 中。每次应答后立即计数，即使汇总尚未写入。退出时核对 `sent`、`written`、`unwritten`，另查 `cancelled`、`failed` 和 `error`。拒绝明细与模块事件共用 512 个队列位置，另为基础事件和收尾信号预留 8 个位置，明细单行最多 4 KiB。拒绝明细在写线程中编码和脱敏，基础事件及其他模块的事件在入队前编码和脱敏。写线程统一编号、落盘和轮转。汇总可减少写入量，每次拒绝仍需应答。
 
 ### 轮转与对账
 
-- 仅轮转拒绝明细。每卷上限为 32 MiB，写入时无需预留整卷空间。下一行将使文件超限时，先将当前卷改名为 `diagnostics.<首序号>-<末序号>.jsonl`，再排他创建新卷。连续编号，不覆盖同名文件。读取器需读完旧句柄，按序号续读已封卷及当前卷，并检查重复与缺口。
-- 默认根目录下多次运行共享 96 MiB 明细预算。在写文件从 4 KiB 起按倍数计入额度，最多 32 MiB。需要扩容时优先回收最早停止写入且可确认归属的明细，额度被占用或无法安全回收时降级。
-- 显式路径只回收本次运行的旧明细，保留当前卷和最多两卷历史。每次启动使用独立目录时，各次明细合计可能超过 96 MiB。主日志不轮转、不自动删除。主日志、目录、读取器仍持有的旧文件和外部副本另计，部署方需管理总磁盘空间。
-- 使用显式路径时，外部程序可移走已封卷的历史明细。清理时若历史卷已不存在且能确认父目录未变，HyperShell 会跳过该卷并继续写入，不计入 `pruned_bytes`。请勿移走正在写入的 `diagnostics.jsonl`。
-- 文件系统报告总块数为 0（如 `tmpfs size=0`）时，仍按上述限额写入。实际写入遇到空间不足时，尝试将拒绝明细输出到 stderr。
-- 退出时用 `sent = written + unwritten` 对账。按落盘记录的 `data.count` 求和，不按行数统计。`fallback_written` 是 `unwritten` 中已写到 stderr 的拒绝次数。`rotations` 和 `pruned_bytes` 分别统计轮转次数和本次清理的字节数，已清理的记录仍计入累计写入量。
+- Linux CLI 在下一条完整记录会使文件超过 32 MiB 时先封卷，再新建活动文件。例如 `hypershell_log.1-320.jsonl` 或显式路径 `run.1-320.jsonl`。不覆盖同名卷。读取器先读完旧句柄，再按序号跟读历史卷和当前卷。
+- Linux 默认目录下的 `check` 和 `run` 共享 96 MiB 额度。新任务最多预留 16 KiB，余额不足时按可用额度预留。只有下一条完整记录放不下时，才从最旧的、能确认归属且已停止写入的卷开始清理。例如剩余 15,500 字节时，写入 14,486 字节不会为了凑足 16 KiB 而删除历史卷。**基础事件和明细一起清理**，旧格式文件不迁移、不清理。
+- 支持扩展属性时，两个命令复用根目录上的 `user.hypershell.audit.free.v1`。同一活动卷扩容时只补足差额，任务结束时尝试归还未用额度，锁被占用时不等待。缓存失效或余额不足时重新核算，已关闭的日志按实际字节数计，仍在写入的日志保留预留额度。
+- 不支持扩展属性时，大目录可并发预核算。仅当其他任务的日志都已关闭且根目录标记未变时，当前任务扩容才可复用本次核算结果。扩容和清理仍使用独占锁。
+- `run` 的写线程在策略准备期间预核算。默认根目录链接数达到 1,024 时，首条基础事件提交前最多等候预核算 200 ms，完成即继续。显式路径不经过这一步。退出等待上限仍为 100 ms。大量历史目录首次核算时，若负载过高或存储过慢，仍可能超时并降级到 stderr。只采集文件的系统会漏掉这部分事件。
+- 显式路径仅管理本次运行，保留当前卷和最多两卷历史。已有内容计入大小，混有启动前数据的卷不自动删除。跨调用复用路径时，首条记录写入前封存的旧卷使用 `run.0-0.jsonl`。序号范围重名时，在扩展名前追加本卷的 inode 号，例如 `run.0-0.12345.jsonl`，仍禁止覆盖。多个运行目录、外部副本和读取器仍持有的文件另计。每次运行宜指定独立目录。
+- 外部程序可移走显式路径的已封卷日志，父目录身份不变时跳过缺失卷，不计入 `pruned_bytes`。请勿移走正在写入的文件。`tmpfs size=0` 等不报告块数的文件系统仍遵守容量上限。
+- 退出时用 `sent = written + unwritten` 对账。仅按上表两类成功拒绝记录的 `data.count` 求和，不按行数统计。`fallback_written` 是 `unwritten` 中已写到 stderr 的拒绝次数。`SandboxExited` 中的 `rotations` 和 `pruned_bytes` 分别统计本次运行的轮转次数和清理字节数，包含写入这条退出记录触发的轮转和清理。已清理的记录仍计入累计写入量。
 - 明细单行超过 4 KiB 时跳过该条，继续处理后续记录。对应拒绝次数计入 `unwritten`，`error` 只保留首次异常。
 - 确认当前卷被替换或长度异常时，本次运行停止使用该文件，后续明细尝试写入 stderr。历史卷校验失败时保留文件，不计入已释放额度。
-- 退出时最多等待写线程 100 ms。默认目录下，收尾时仅在写入成功且需要复用额外额度时保留共享额度锁，写入失败立即释放。扫描用完等待时间的三分之二时停止核算，尝试将剩余明细写入 stderr。
-- 序号在出队后分配，序号连续也可能有队列丢失。`flush_complete=false` 表示尚未确认写线程完成，此时计数可能不完整，不能直接将 `unwritten` 判为丢失。两路均无法输出时可能看不到汇总。
+- 退出时最多等待写线程 100 ms。默认目录下，收尾时仅在写入成功且需要复用额外额度时保留共享额度锁，写入失败立即释放。扫描用完等待时间的三分之二时停止核算，尝试将剩余记录写入 stderr。
+- 序号在出队后分配，`rejected` 统计入队失败的记录条数，序号连续也可能有队列丢失。`flush_complete=false` 表示尚未确认写线程完成，此时计数可能不完整，不能直接将 `unwritten` 判为丢失。收尾超时或写线程断开时，尽力向 stderr 输出一次摘要。`queued` 为尚未开始的记录数，`unknown` 为已开始但结果未确认的记录数，均不自动重放。文件和 stderr 都不可用时可能看不到汇总。
 
 外层拦截、文件挂载拒绝、未选中的系统调用及网关连接决策均不在该明细的覆盖范围。
+
+## 模块写入接口
+
+CLI 在 `run` 初始化后调用 `audit.writer_for(Module::Gateway)` 或 `audit.writer_for(Module::Credential)`，将返回的 `AuditWriter` 传给对应模块。以下两个示例只用模拟数据。实际模块和实时上报尚未接入，不改变网关已有的交付失败处理。
+
+```rust
+use hypershell_core::audit::{AuditWriter, EventType, ModuleEvent, SubmitError};
+
+fn gateway(writer: &AuditWriter) -> Result<(), SubmitError> {
+    writer.try_record(ModuleEvent {
+        kind: EventType::Audit,
+        event: "ConnectionDenied",
+        data: &serde_json::json!({"rule": "example", "port": 443}),
+    })
+}
+```
+
+```rust
+use hypershell_core::audit::{AuditWriter, EventType, ModuleEvent, SubmitError};
+
+fn credential(writer: &AuditWriter) -> Result<(), SubmitError> {
+    writer.try_record(ModuleEvent {
+        kind: EventType::Audit,
+        event: "CredentialAccess",
+        data: &serde_json::json!({"operation": "read", "result": "denied"}),
+    })
+}
+```
+
+仅传 `kind`、`event` 和 JSON 对象 `data`。公共组件补齐来源、格式、时间、进程号和序号，统一脱敏和写入。模块不打开文件，也不传入凭据值。示例将错误交还调用方处理。
+
+| 返回值 | 调用方处理 |
+|---|---|
+| `Ok(())` | 已入队。持久化和上报均未确认 |
+| `Err(SubmitError::Full)` | 记录本次入队失败，不阻塞重试 |
+| `Err(SubmitError::Closed)` | 停止使用该句柄，按模块交付失败规则处理 |
+| `Err(SubmitError::Invalid)` | 修正事件名或数据。名称为 1 到 128 个 ASCII 字母、数字、点、下划线或短横线，整行须符合大小限制 |
 
 ## 受管代理结果
 

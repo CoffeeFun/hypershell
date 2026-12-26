@@ -106,7 +106,7 @@ Linux 的默认资源模式使用委托的 cgroup v2。部署方通过外层 cgr
 
 可选的 profile `[exec_rules]` 在准备任务沙箱前检查提交的命令参数，三平台使用同一规则引擎。拒绝规则优先；未配置时保留原行为，默认模板允许未匹配的命令。配置、示例与覆盖范围见[命令规则](docs/policy.md#命令权限)。
 
-当 profile 设置 `audit.enabled = true` 时，`run` 和 `check` 每次调用都会在独立目录中写入 `audit.jsonl`，也可用 `--audit-log PATH` 指定其他文件。在 Linux 上，若同时设置 `audit.record_denied = true`，`run` 还会尝试将指定系统调用的拒绝明细写入 `diagnostics.jsonl`。默认路径和 `check --probe-only` 的行为见[审计日志](docs/audit.md)。
+当 profile 设置 `audit.enabled = true` 时，`run` 和 `check` 每次调用都会在独立目录中写入 `hypershell_log.jsonl`，也可用 `--audit-log PATH` 指定其他文件。在 Linux 上，若同时设置 `audit.record_denied = true`，`run` 还会尝试将指定系统调用的拒绝明细写入同一文件，标记为 `category=diagnostic`。默认路径和 `check --probe-only` 的行为见[审计日志](docs/audit.md)。
 
 Windows 默认离线，`windows-network-proxy` 使用 HTTPS 白名单，`windows-network-host` 开放宿主网络。详见[网络边界](docs/network.md)。
 

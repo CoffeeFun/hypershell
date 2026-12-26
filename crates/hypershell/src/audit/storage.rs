@@ -18,10 +18,23 @@ use std::{
 pub(super) const AUDIT_OPEN_FLAGS: i32 =
     libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
 
+pub(super) const DEFAULT_LOG: &str = "hypershell_log.jsonl";
+
+// Link count also detects new run directories within one filesystem clock tick.
+#[cfg(target_os = "linux")]
+pub(super) type RootStamp = (SystemTime, u64, u64);
+
+#[cfg(target_os = "linux")]
+pub(super) fn root_stamp(meta: &fs::Metadata) -> Option<RootStamp> {
+    Some((meta.modified().ok()?, meta.ino(), meta.nlink()))
+}
+
 #[derive(Clone)]
 pub(super) struct Destination {
     pub path: PathBuf,
     pub managed: bool,
+    #[cfg(target_os = "linux")]
+    pub previous_root: Option<RootStamp>,
     #[cfg(unix)]
     parent_id: Option<(u64, u64)>,
 }
@@ -31,6 +44,8 @@ impl Destination {
         Self {
             path: path.to_owned(),
             managed: false,
+            #[cfg(target_os = "linux")]
+            previous_root: None,
             #[cfg(unix)]
             parent_id: parent_identity(path).ok(),
         }
@@ -50,13 +65,17 @@ impl Destination {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(io::Error::other)?;
         let dir = root.join(format!("run-{}-{}", std::process::id(), time.as_nanos()));
+        #[cfg(target_os = "linux")]
+        let previous_root = root_stamp(&fs::metadata(&root)?);
         private_directory(&dir)?;
-        let path = dir.join("audit.jsonl");
+        let path = dir.join(DEFAULT_LOG);
         Ok(Self {
             #[cfg(unix)]
             parent_id: Some(parent_identity(&path)?),
             path,
             managed: true,
+            #[cfg(target_os = "linux")]
+            previous_root,
         })
     }
 
@@ -277,10 +296,6 @@ impl Fallback {
         }
     }
 
-    pub fn retrying(&self) -> bool {
-        self.retry_at.is_some()
-    }
-
     pub fn ready(&self) -> bool {
         !self.stopped && self.retry_at.is_none_or(|when| Instant::now() >= when)
     }
@@ -329,9 +344,9 @@ impl Drop for Fallback {
 }
 
 #[cfg(unix)]
-fn stderr_line(mut line: &[u8]) -> bool {
+pub(super) fn stderr_line(mut line: &[u8]) -> bool {
     use crate::run_cmd::InterruptibleWriter;
-    // Main and diagnostics may fall back simultaneously. Never queue behind
+    // The writer and shutdown reporter can fail concurrently. Never queue behind
     // a slow stderr writer or interleave two audit records.
     static PARTIAL: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
     let Ok(mut partial) = PARTIAL.try_lock() else {
@@ -395,7 +410,7 @@ fn stderr_line(mut line: &[u8]) -> bool {
 }
 
 #[cfg(windows)]
-fn stderr_line(line: &[u8]) -> bool {
+pub(super) fn stderr_line(line: &[u8]) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
     let err = io::stderr().as_raw_handle();
@@ -411,15 +426,13 @@ pub(super) fn warn_oversized() {
     );
 }
 
-/// Verify the original handle and path only during recovery. Ordinary writes
-/// do not pay for extra metadata lookups.
+/// Verify the original handle and path after preparation or during recovery.
 pub(super) fn check_retry(file: &File, dest: &Destination, expected: u64) -> io::Result<()> {
     dest.check_parent()?;
     check_file(&dest.path, &file.metadata()?, expected, dest.managed)
 }
 
-// An explicit main log may retain its original permissions. All diagnostics
-// and managed logs must still be private when reopened or reclaimed.
+// Preserve explicit append permissions. Managed files and retired volumes must be private.
 pub(super) fn check_file(
     path: &Path,
     handle: &fs::Metadata,

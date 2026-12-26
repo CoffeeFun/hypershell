@@ -202,7 +202,7 @@ class Sampling(unittest.TestCase):
 
 class CommandAndReport(unittest.TestCase):
     def test_guard_audit_requires_real_installed_and_reaped_lifecycle(self):
-        common = dict(schema=1, runtime_pid=123, scope="run", profile="python-code", job_id=1,
+        common = dict(schema=1, hypershell_pid=123, module="sandbox", type="audit", scope="run", profile="python-code", job_id=1,
                       generation=1, profile_hash="a" * 64)
         records = [dict(common, sequence=1, event="ProbeResult", probe=dict(abi=4, landlock_ok=True,
                     nnp_ok=True, seccomp_ok=True, cgroup_writable=True)),
@@ -214,7 +214,7 @@ class CommandAndReport(unittest.TestCase):
                         reason=dict(kind="exited", code=0))]
         encode = lambda rows: ("\n".join(json.dumps(row) for row in rows) + "\n").encode()
         self.assertEqual(bench.guard_audit(encode(records), 123), records)
-        for index, change in ((0, dict(runtime_pid=125)), (1, dict(error="failed")),
+        for index, change in ((0, dict(hypershell_pid=125)), (1, dict(error="failed")),
                               (2, dict(enforcement_installed=False)), (3, dict(reaped=False)),
                               (3, dict(job_id=99)), (3, dict(sequence=7))):
             changed = [dict(row) for row in records]

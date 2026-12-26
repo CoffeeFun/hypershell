@@ -56,7 +56,7 @@ Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模�
 
 对于需要持续输出的长期运行任务，可在自定义 `windows.legacy` Profile 的 `[resources]` 中将 `stdout_max` 或 `stderr_max` 设为 `"unlimited"`，取消对应的单路上限。即使两项都设为 `"unlimited"`，显式传入的 `--max-output-bytes N` 仍限制两路合计字节数。
 
-`run` 将载荷的非零退出码或运行终止原因写到 stderr。`run` 和 `check` 按 profile 的 `audit.enabled` 记录 JSONL。可用 `--audit-log PATH` 替代[默认路径](audit.md#默认目录)，关闭总开关时不写文件。`check --probe-only` 仅在传入路径时记录。普通日志存储故障时尽力向 stderr 输出，保留业务退出码。
+`run` 将载荷的非零退出码或运行终止原因写到 stderr。`run` 和 `check` 按 profile 的 `audit.enabled` 将基础事件和适用的拒绝明细写入同一份 `hypershell_log.jsonl`，同一次运行共享序号。可用 `--audit-log PATH` 替代[默认路径](audit.md#默认目录)，关闭总开关时不写文件。`check --probe-only` 仅在传入路径时记录。普通日志存储故障时尽力向 stderr 输出，保留业务退出码。
 
 > **Linux 拒绝审计可能影响任务运行。** 使用 `run` 且 profile 启用 `audit.enabled` 和 `audit.record_denied` 时，HyperShell 默认尝试启用 Seccomp Notify。命中指定拒绝规则的线程需等待 HyperShell 应答。监听线程异常退出或有请求持续等待且监听器无进展时，HyperShell 会终止并回收当前任务。若要保留主审计并由内核直接拒绝，启动时加 `--no-seccomp-notify`。详见[适用规则和故障处理](audit.md#linux-运行时拒绝审计)。
 
