@@ -1,3 +1,5 @@
+mod common;
+
 use hypershell_core::policy::{
     v1::DevicesDefault, CompileContext, JobFilesystemRestrictions, JobRestrictions, PolicyCompiler,
     PolicyDeclaration, PolicyError,
@@ -26,13 +28,7 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "hypershell-policy-v1-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        fs::create_dir(&path).unwrap();
+        let path = common::fixture_root("policy-v1");
         fs::create_dir(path.join("work")).unwrap();
         fs::create_dir(path.join("work/limited")).unwrap();
         fs::create_dir(path.join("outside")).unwrap();
@@ -41,13 +37,27 @@ impl Fixture {
 
     fn context(&self) -> CompileContext {
         CompileContext {
-            workspace: fs::canonicalize(self.0.join("work")).unwrap(),
+            workspace: self.0.join("work"),
             job_scratch: self.0.clone(),
             agent_root: PathBuf::new(),
             uid: 0,
         }
     }
 
+    fn filesystem_declaration(
+        read_only: &[&Path],
+        optional: &[&str],
+        deny: &[&Path],
+    ) -> PolicyDeclaration {
+        let mut profile = common::filesystem_profile();
+        let fs = &mut profile["filesystem"];
+        fs["read_only"] = toml::Value::try_from(read_only).unwrap();
+        fs["read_only_if_exists"] = toml::Value::try_from(optional).unwrap();
+        fs["deny"] = toml::Value::try_from(deny).unwrap();
+        PolicyDeclaration::parse(&toml::to_string(&profile).unwrap()).unwrap()
+    }
+
+    // Keep the Linux profile for tests of Linux-specific declarations and controls.
     fn source() -> String {
         let bundled = include_str!("../../../profiles/python-code.toml");
         let start = bundled.find("read_only = ").unwrap();
@@ -63,13 +73,6 @@ impl Fixture {
 
     fn declaration() -> PolicyDeclaration {
         PolicyDeclaration::parse(&Self::source()).unwrap()
-    }
-
-    fn optional_readonly(paths: &[&str]) -> String {
-        Self::source().replace(
-            "read_only = []",
-            &format!("read_only = []\nread_only_if_exists = {paths:?}"),
-        )
     }
 }
 
@@ -122,8 +125,7 @@ fn linux_device_tree_is_reserved_after_binding_and_alias_resolution() {
     let compiler = PolicyCompiler::new(None);
 
     for path in ["${AGENT_ROOT}/null", "${WORKSPACE}/alias/null"] {
-        let source = Fixture::optional_readonly(&[path]);
-        let declaration = PolicyDeclaration::parse(&source).unwrap();
+        let declaration = Fixture::filesystem_declaration(&[], &[path], &[]);
         let error = compiler
             .prepare(
                 "test",
@@ -210,7 +212,7 @@ fn unused_default_cwd_requires_no_binding_and_task_expression_is_expanded() {
 fn job_grants_can_narrow_but_cannot_introduce_a_new_path() {
     let fixture = Fixture::new();
     let context = fixture.context();
-    let declaration = Fixture::declaration();
+    let declaration = Fixture::filesystem_declaration(&[], &[], &[]);
     let compiler = PolicyCompiler::new(None);
     let grant = |path: PathBuf| JobRestrictions {
         filesystem: Some(JobFilesystemRestrictions {
@@ -226,10 +228,10 @@ fn job_grants_can_narrow_but_cannot_introduce_a_new_path() {
         .prepare("test", &declaration, &context, 0, &grant(limited.clone()))
         .unwrap();
     assert_eq!(snapshot.fs().writable(), [limited]);
-    let outside = fs::canonicalize(fixture.0.join("outside")).unwrap();
+    let outside = fixture.0.join("outside");
     assert!(matches!(
         compiler.prepare("test", &declaration, &context, 0, &grant(outside)),
-        Err(PolicyError::Invalid(_)),
+        Err(PolicyError::Invalid(message)) if message.contains("cannot grant access"),
     ));
 }
 
@@ -246,19 +248,15 @@ fn optional_readonly_is_resolved_after_job_narrowing_and_denies() {
     fs::write(&child, b"data").unwrap();
     fs::create_dir(&denied).unwrap();
 
-    let mut source: toml::Value = Fixture::optional_readonly(&[
-        "${AGENT_ROOT}/present",
-        "${AGENT_ROOT}/missing",
-        "${AGENT_ROOT}/denied",
-    ])
-    .parse()
-    .unwrap();
-    let filesystem = source["filesystem"].as_table_mut().unwrap();
-    filesystem.insert(
-        "deny".into(),
-        toml::Value::Array(vec![denied.to_str().unwrap().into()]),
+    let declaration = Fixture::filesystem_declaration(
+        &[],
+        &[
+            "${AGENT_ROOT}/present",
+            "${AGENT_ROOT}/missing",
+            "${AGENT_ROOT}/denied",
+        ],
+        &[&denied],
     );
-    let declaration = PolicyDeclaration::parse(&toml::to_string(&source).unwrap()).unwrap();
     assert!(declaration.active_bindings().contains(&"AGENT_ROOT"));
     let compiler = PolicyCompiler::new(None);
     let snapshot = compiler
@@ -323,8 +321,8 @@ fn optional_readonly_rejects_failed_traversal_and_dangling_symlinks() {
         ("dangling", std::io::ErrorKind::NotFound),
         ("dangling/child", std::io::ErrorKind::NotFound),
     ] {
-        let source = Fixture::optional_readonly(&[&format!("${{WORKSPACE}}/{suffix}")]);
-        let declaration = PolicyDeclaration::parse(&source).unwrap();
+        let declaration =
+            Fixture::filesystem_declaration(&[], &[&format!("${{WORKSPACE}}/{suffix}")], &[]);
         let error = compiler
             .prepare(
                 "test",
@@ -712,9 +710,7 @@ fn job_narrowing_preserves_profile_readonly_carveouts() {
     let fixture = Fixture::new();
     let context = fixture.context();
     let protected = context.workspace.join("limited");
-    let source =
-        Fixture::source().replace("read_only = []", &format!("read_only = [{protected:?}]"));
-    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let declaration = Fixture::filesystem_declaration(&[&protected], &[], &[]);
     let snapshot = PolicyCompiler::new(None)
         .prepare(
             "narrowed",
@@ -739,9 +735,7 @@ fn job_narrowing_cannot_promote_profile_readonly_path() {
     let fixture = Fixture::new();
     let context = fixture.context();
     let protected = context.workspace.join("limited");
-    let source =
-        Fixture::source().replace("read_only = []", &format!("read_only = [{protected:?}]"));
-    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let declaration = Fixture::filesystem_declaration(&[&protected], &[], &[]);
     let error = PolicyCompiler::new(None)
         .prepare(
             "promoted",
@@ -771,11 +765,7 @@ fn job_narrowing_ignores_excluded_git_worktree_optional_path() {
     let src = context.workspace.join("src");
     fs::create_dir(&src).unwrap();
     fs::write(context.workspace.join(".git"), b"gitdir: /tmp/real-git\n").unwrap();
-    let source = Fixture::source().replace(
-        "read_only = []",
-        "read_only = []\nread_only_if_exists = [\"${WORKSPACE}/.git/config\"]",
-    );
-    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let declaration = Fixture::filesystem_declaration(&[], &["${WORKSPACE}/.git/config"], &[]);
     let snapshot = PolicyCompiler::new(None)
         .prepare(
             "worktree",
@@ -804,11 +794,7 @@ fn job_narrowing_only_readonly_ignores_excluded_git_worktree_optional_path() {
     let fixture = Fixture::new();
     let context = fixture.context();
     fs::write(context.workspace.join(".git"), b"gitdir: /tmp/real-git\n").unwrap();
-    let source = Fixture::source().replace(
-        "read_only = []",
-        "read_only = []\nread_only_if_exists = [\"${WORKSPACE}/.git/config\"]",
-    );
-    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let declaration = Fixture::filesystem_declaration(&[], &["${WORKSPACE}/.git/config"], &[]);
     let snapshot = PolicyCompiler::new(None)
         .prepare(
             "worktree-readonly",
@@ -839,11 +825,7 @@ fn job_narrowing_ignores_excluded_optional_path_outside_final_writable() {
     fs::create_dir(&src).unwrap();
     let blocker = context.workspace.join("not-a-dir");
     fs::write(&blocker, b"file").unwrap();
-    let source = Fixture::source().replace(
-        "read_only = []",
-        "read_only = []\nread_only_if_exists = [\"${WORKSPACE}/not-a-dir/config\"]",
-    );
-    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let declaration = Fixture::filesystem_declaration(&[], &["${WORKSPACE}/not-a-dir/config"], &[]);
     let snapshot = PolicyCompiler::new(None)
         .prepare(
             "excluded",
@@ -963,9 +945,7 @@ fn narrowed_profile_readonly_can_be_upgraded_by_explicit_add_read_write() {
     let fixture = Fixture::new();
     let context = fixture.context();
     let protected = context.workspace.join("limited");
-    let source =
-        Fixture::source().replace("read_only = []", &format!("read_only = [{protected:?}]"));
-    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let declaration = Fixture::filesystem_declaration(&[&protected], &[], &[]);
     let snapshot = PolicyCompiler::new(None)
         .prepare(
             "upgraded",

@@ -1,6 +1,8 @@
 //! Per-job filesystem additions: `add_read_only` / `add_read_write` grants the
 //! calling Agent approved, applied after narrowing and before denies.
 
+mod common;
+
 use hypershell_core::policy::{
     AccessMode, CompileContext, JobFilesystemRestrictions, JobRestrictions, PolicyCompiler,
     PolicyDeclaration, PolicyError, PolicySnapshot,
@@ -8,7 +10,6 @@ use hypershell_core::policy::{
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
 };
 
 struct Fixture {
@@ -17,16 +18,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "hypershell-expansion-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        fs::create_dir(&root).unwrap();
-        let root = fs::canonicalize(root).unwrap();
+        let root = common::fixture_root("expansion");
         for dir in [
             "work/limited",
+            "system",
             "extra/data/.git/hooks",
             "extra/data/sub",
             "extra/denied",
@@ -52,34 +47,23 @@ impl Fixture {
         }
     }
 
-    /// The python-code profile with fixture-local read-only paths and a deny.
     fn source(&self) -> String {
-        include_str!("../../../profiles/python-code.toml")
-            .lines()
-            .map(|line| {
-                if line.starts_with("read_only_if_exists = ") {
-                    // One existing optional grant, one that is missing, and a
-                    // dangling link inside the denied directory.
-                    format!(
-                        "read_only_if_exists = [{:?}, {:?}, {:?}]",
-                        self.path("extra/optional"),
-                        self.path("outside/absent"),
-                        self.path("extra/denied/dangling"),
-                    )
-                } else if line.starts_with("read_only = ") {
-                    format!(
-                        "read_only = [\"/usr\", {:?}, {:?}]",
-                        self.path("extra/upgrade"),
-                        self.path("extra/data/.git"),
-                    )
-                } else if line == "deny = []" {
-                    format!("deny = [{:?}]", self.path("extra/denied"))
-                } else {
-                    line.to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut profile = common::filesystem_profile();
+        let fs = &mut profile["filesystem"];
+        fs["read_only"] = toml::Value::try_from([
+            self.path("system"),
+            self.path("extra/upgrade"),
+            self.path("extra/data/.git"),
+        ])
+        .unwrap();
+        fs["read_only_if_exists"] = toml::Value::try_from([
+            self.path("extra/optional"),
+            self.path("outside/absent"),
+            self.path("extra/denied/dangling"),
+        ])
+        .unwrap();
+        fs["deny"] = toml::Value::try_from([self.path("extra/denied")]).unwrap();
+        toml::to_string(&profile).unwrap()
     }
 
     fn try_prepare(
@@ -206,7 +190,7 @@ fn a_dangling_optional_grant_under_a_deny_does_not_fail_preparation() {
         ),
         // Narrowing drops the dangling grant, then an addition covers it.
         JobFilesystemRestrictions {
-            read_only: Some(vec!["/usr".into()]),
+            read_only: Some(text(&[fixture.path("system")])),
             ..add(&[], &[fixture.path("extra")])
         },
     ] {
@@ -240,7 +224,7 @@ fn additions_apply_after_narrowing_and_keep_carveouts() {
     let data = fixture.path("extra/data");
     // The narrowing lists drop extra/data/.git and name neither addition.
     let snapshot = fixture.prepare(JobFilesystemRestrictions {
-        read_only: Some(vec!["/usr".into()]),
+        read_only: Some(text(&[fixture.path("system")])),
         read_write: Some(text(&[work.clone()])),
         ..add(&[fixture.path("outside")], &[data.clone()])
     });
@@ -258,7 +242,7 @@ fn an_explicit_upgrade_survives_narrowing_and_its_parents_carveout() {
     // parent writable must not then skip the explicit .git upgrade as covered,
     // or the parent's carve-out would restore .git as read-only.
     let snapshot = fixture.prepare(JobFilesystemRestrictions {
-        read_only: Some(vec!["/usr".into()]),
+        read_only: Some(text(&[fixture.path("system")])),
         ..add(&[], &[data.clone(), git.clone()])
     });
     for path in [&data, &git] {
@@ -274,6 +258,25 @@ fn an_explicit_upgrade_survives_narrowing_and_its_parents_carveout() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_rejects_writable_additions_below_a_readonly_carveout() {
+    let fixture = Fixture::new();
+    let data = fixture.path("extra/data");
+    let hooks = data.join(".git/hooks");
+    let error = fixture
+        .try_prepare(add(&[], &[data, hooks.clone()]))
+        .unwrap_err();
+    assert!(
+        matches!(&error, PolicyError::Invalid(message)
+            if message.contains("job.filesystem.add_read_write")
+            && message.contains("lies under profile read-only path")
+            && message.contains(hooks.to_str().unwrap())),
+        "{error}"
+    );
+}
+
+#[cfg(not(windows))]
 #[test]
 fn a_path_below_a_carveout_can_be_added_writable() {
     let fixture = Fixture::new();
@@ -312,7 +315,17 @@ fn profile_and_job_denies_still_win() {
 #[test]
 fn malformed_and_reserved_paths_are_rejected() {
     let fixture = Fixture::new();
-    for path in ["/", "/dev/shm", "relative", "${WORKSPACE}/x", "/usr/../etc"] {
+    #[cfg(windows)]
+    let paths = [
+        r"C:\",
+        r"C:\work\*",
+        "relative",
+        "${WORKSPACE}/x",
+        r"C:\work\..\etc",
+    ];
+    #[cfg(not(windows))]
+    let paths = ["/", "/dev/shm", "relative", "${WORKSPACE}/x", "/usr/../etc"];
+    for path in paths {
         for filesystem in [
             JobFilesystemRestrictions {
                 add_read_only: vec![path.into()],

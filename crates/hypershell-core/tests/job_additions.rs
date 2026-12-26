@@ -1,6 +1,8 @@
 //! Per-job filesystem additions over IPC: the Runtime applies them as sent
 //! and only hands them to a backend that reports the expansion control.
 
+mod common;
+
 use hypershell_core::{
     backend::{
         Backend, BackendDescriptor, BackendProbe, BackendRegistry, Boundary, ControlSupport,
@@ -76,6 +78,9 @@ struct Fake {
 impl Backend for Fake {
     fn descriptor(&self) -> BackendDescriptor {
         BackendDescriptor {
+            #[cfg(windows)]
+            id: "windows.mxc",
+            #[cfg(not(windows))]
             id: "linux.process",
             boundary: Boundary::Process,
             cleanup_scope: CleanupScope::ProcessTree,
@@ -83,16 +88,20 @@ impl Backend for Fake {
     }
 
     fn probe(&self) -> Result<BackendProbe, ExecutionError> {
-        let mut controls: Vec<_> = [
+        #[cfg(windows)]
+        let required = ["identity", "filesystem", "network"];
+        #[cfg(not(windows))]
+        let required = [
             "identity",
             "filesystem",
             "isolation",
             "capabilities.linux",
             "syscalls",
-        ]
-        .into_iter()
-        .map(|name| (name.to_owned(), ControlSupport::Native))
-        .collect();
+        ];
+        let mut controls: Vec<_> = required
+            .into_iter()
+            .map(|name| (name.to_owned(), ControlSupport::Native))
+            .collect();
         if self.expansion {
             controls.push((EXPANSION_CONTROL.to_owned(), ControlSupport::Native));
         }
@@ -110,7 +119,7 @@ impl Backend for Fake {
             .push(job.snapshot.fs().writable().to_vec());
         Ok(Box::new(Plan {
             report: PreparationReport {
-                backend: "linux.process",
+                backend: self.descriptor().id,
                 cleanup_scope: CleanupScope::ProcessTree,
                 controls: self.probe()?.controls,
                 details: Value::Null,
@@ -131,16 +140,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(expansion_control: bool) -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "hypershell-additions-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
+        let root = common::fixture_root("additions");
         for dir in ["work", "extra/data/.git", "outside"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
-        let root = fs::canonicalize(root).unwrap();
         let seen = Seen::default();
         let removed = Removed::default();
         let backends = BackendRegistry::new(vec![Arc::new(Fake {
@@ -180,23 +183,13 @@ impl Fixture {
             .handle(serde_json::from_value::<Request>(message).unwrap())
     }
 
-    /// Register python-code with `extra/data/.git` as a profile read-only path.
-    fn register(&self) -> (String, u64) {
-        let git = format!("read_only = [{:?}]", self.path("extra/data/.git"));
-        let source = include_str!("../../../profiles/python-code.toml")
-            .replace("TMPDIR = \"${SANDBOX_TMP}\"\n", "")
-            .replace(", \"${SANDBOX_TMP}\"", "")
-            .lines()
-            .filter(|line| !line.starts_with("read_only_if_exists = "))
-            .map(|line| {
-                if line.starts_with("read_only = ") {
-                    git.as_str()
-                } else {
-                    line
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+    fn register(&self, read_only: &[String]) -> (String, u64) {
+        let mut profile = common::filesystem_profile();
+        // The fake backend only needs the fixture workspace.
+        profile["identity"]["environment"] = toml::Value::Table(toml::Table::new());
+        profile["filesystem"]["read_write"] = toml::Value::try_from(["${WORKSPACE}"]).unwrap();
+        profile["filesystem"]["read_only"] = toml::Value::try_from(read_only).unwrap();
+        let source = toml::to_string(&profile).unwrap();
         let response = self.send(json!({"type": "policy.register", "source": source}));
         assert_eq!(response.kind, "policy_ok", "{:?}", response.data);
         (
@@ -229,7 +222,7 @@ impl Drop for Fixture {
 #[test]
 fn an_added_grant_launches_without_a_round_trip_and_is_reported() {
     let fixture = Fixture::new(true);
-    let policy = fixture.register();
+    let policy = fixture.register(&[fixture.path("extra/data/.git")]);
     let data = fixture.path("extra/data");
     let started = fixture.run(&policy, json!({"add_read_write": [data]}));
     assert_eq!(started.kind, "job.started", "{:?}", started.data);
@@ -253,7 +246,7 @@ fn an_added_grant_launches_without_a_round_trip_and_is_reported() {
 #[test]
 fn additions_a_glob_deny_removes_during_preparation_are_not_reported() {
     let fixture = Fixture::new(true);
-    let policy = fixture.register();
+    let policy = fixture.register(&[fixture.path("extra/data/.git")]);
     let data = fixture.path("extra/data");
     let outside = fixture.path("outside");
     // The backend drops `outside`, as MXC does for a grant a glob deny covers.
@@ -283,7 +276,7 @@ fn additions_a_glob_deny_removes_during_preparation_are_not_reported() {
 #[test]
 fn a_backend_without_the_expansion_control_never_receives_additions() {
     let fixture = Fixture::new(false);
-    let policy = fixture.register();
+    let policy = fixture.register(&[fixture.path("extra/data/.git")]);
     let response = fixture.run(
         &policy,
         json!({"add_read_write": [fixture.path("extra/data")]}),
@@ -303,16 +296,15 @@ fn a_backend_without_the_expansion_control_never_receives_additions() {
 
 #[test]
 fn removed_approval_messages_are_unknown() {
-    let fixture = Fixture::new(true);
-    let policy = fixture.register();
-    let request = json!({
+    let mut request = json!({
         "id": 1,
         "type": "job.run",
-        "instance_id": policy.0,
-        "generation": policy.1,
+        "instance_id": "test",
+        "generation": 1,
         "argv": ["/bin/true"],
-        "expansion": {"read_write": [fixture.path("extra/data")]},
     });
+    serde_json::from_value::<Request>(request.clone()).unwrap();
+    request["expansion"] = json!({"read_write": ["/extra/data"]});
     assert!(serde_json::from_value::<Request>(request).is_err());
     let approve = json!({"id": 2, "type": "job.approve", "approval_id": "x"});
     assert!(serde_json::from_value::<Request>(approve).is_err());
@@ -321,7 +313,7 @@ fn removed_approval_messages_are_unknown() {
 #[test]
 fn invalid_resources_never_reach_prepare() {
     let fixture = Fixture::new(true);
-    let (instance, generation) = fixture.register();
+    let (instance, generation) = fixture.register(&[]);
     for (name, value) in [
         ("max_memory_bytes", 0),
         ("max_cpu_percent", 0),
@@ -330,7 +322,13 @@ fn invalid_resources_never_reach_prepare() {
     ] {
         let mut request = json!({"type":"job.run","instance_id":instance,"generation":generation,"argv":["/bin/true"]});
         request[name] = json!(value);
-        fixture.send(request);
+        let response = fixture.send(request);
+        assert_eq!(response.kind, "error", "{:?}", response.data);
+        assert!(
+            response.data["message"].as_str().unwrap().contains(name),
+            "{:?}",
+            response.data
+        );
         assert_eq!(fixture.prepared(), 0);
     }
     for (i, percent) in [None, Some(1), Some(100)].into_iter().enumerate() {
@@ -338,7 +336,8 @@ fn invalid_resources_never_reach_prepare() {
         if let Some(value) = percent {
             request["max_cpu_percent"] = json!(value);
         }
-        fixture.send(request);
+        let response = fixture.send(request);
+        assert_eq!(response.kind, "job.started", "{:?}", response.data);
         assert_eq!(fixture.prepared(), i + 1);
     }
 }
